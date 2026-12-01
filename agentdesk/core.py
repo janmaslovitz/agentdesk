@@ -159,7 +159,14 @@ DEFAULT_SETTINGS = """# AgentDesk settings. Edit here or in the dashboard.
 
 # Accounts the projects can use. kind = "subscription": a Claude login kept in its own folder
 # (empty config_dir = your normal Claude Code login). kind = "api_key": the key is read from the
-# environment variable named in key_env (never stored here).
+# environment variable named in key_env (never stored here). kind = "custom": an Anthropic-compatible provider, e.g.
+#   [[accounts]]
+#   name = "deepseek"
+#   kind = "custom"
+#   base_url = "https://api.deepseek.com/anthropic"
+#   key_env = "DEEPSEEK_API_KEY"   # NAME of the env variable holding the key, never the key
+#   key_file = ""                  # optional dotenv file, read only when key_env is not set
+#   models = { haiku = "deepseek-chat", sonnet = "deepseek-chat", opus = "deepseek-reasoner" }
 [[accounts]]
 name = "default"
 kind = "subscription"
@@ -201,6 +208,7 @@ effort = "low"
 max_turns = 20
 budget_usd = 0.6
 rounds = 1
+# account = ""   # empty: the project's account; e.g. "deepseek" (the name of an [[accounts]] entry)
 
 # Architect: reads the repository and turns a goal into a dependency graph of tasks (a draft plan you approve).
 # rounds: how many times it may fix the plan after the checks (cycles, files two parallel tasks both touch).
@@ -210,16 +218,19 @@ effort = "high"
 max_turns = 60
 budget_usd = 4.0
 rounds = 3
+# account = ""   # empty: the project's account
 
 [router]
 model = "haiku"
 max_turns = 12
 budget_usd = 0.30
+# account = ""   # empty: the project's account
 
 [tiers.mechanical]
 model = "haiku"
 max_turns = 40
 budget_usd = 1.0
+# account = ""   # empty: the project's account; e.g. "deepseek" (a tier moving up uses its own account setting)
 next = "standard"
 
 [tiers.standard]
@@ -303,6 +314,30 @@ stale_days = 3
 max_runs_mb = 200
 max_log_mb = 20
 interval_min = 30
+
+# Prices for calls made through custom accounts (e.g. DeepSeek): the CLI's own total_cost_usd uses Anthropic
+# prices, so for these calls the cost is computed from this table instead.
+# СВЕРИТЬ ПРАЙС / verify the price: https://api-docs.deepseek.com/quick_start/pricing
+# Prices are USD per million tokens. Pricing applies only to custom accounts (subscription and api_key
+# accounts keep the CLI's cost). A model missing here falls back to the CLI's cost.
+[pricing."deepseek-chat"]
+input = 0.28
+cache_read = 0.028
+cache_write = 0.28
+output = 0.42
+
+[pricing."deepseek-reasoner"]
+input = 0.28
+cache_read = 0.028
+cache_write = 0.28
+output = 0.42
+
+# placeholder: same values as deepseek-chat until the real price is known
+[pricing."deepseek-flash"]
+input = 0.28
+cache_read = 0.028
+cache_write = 0.28
+output = 0.42
 
 [guard]
 deny = [
@@ -556,10 +591,83 @@ def account(name: str | None) -> dict:
     return next((a for a in accts if a.get("name") == name), accts[0] if accts else {"name": "default", "kind": "subscription"})
 
 
+def role_account(p: "Project", name: str | None, log=None) -> dict:
+    """The account a tier or role runs on: the one named in settings.toml (`account = "..."` under a tier, [review],
+    [router] or [architect]); empty or unknown: the project's own account (an unknown name is logged)."""
+    if not name:
+        return p.account
+    found = next((a for a in settings().get("accounts", []) if a.get("name") == name), None)
+    if found is not None:
+        return found
+    if log:
+        log(f"settings: unknown account {name!r} for a tier or role; using the project's account")
+    return p.account
+
+
+def is_custom(acct: dict) -> bool:
+    return acct.get("kind") == "custom"
+
+
+def usage_capable(acct: dict) -> bool:
+    """Only subscription accounts have Anthropic usage to read."""
+    return acct.get("kind") in (None, "", "subscription")
+
+
+def _dotenv_value(path: str, name: str) -> str:
+    try:
+        text = Path(path).expanduser().read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return ""
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        k, sep, v = line.partition("=")
+        if sep and k.strip() == name:
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                v = v[1:-1]
+            return v
+    return ""
+
+
+def account_key(acct: dict) -> str:
+    """The account's key: from the env variable named in key_env, else from the dotenv file key_file. "" if none."""
+    name = acct.get("key_env") or ""
+    if not name:
+        return ""
+    key = os.environ.get(name, "")
+    if not key and acct.get("key_file"):
+        key = _dotenv_value(str(acct["key_file"]), name)
+    return key
+
+
+def resolve_model(acct: dict, model: str | None) -> str | None:
+    """Custom accounts map the model aliases (haiku/sonnet/opus) to the provider's own model names."""
+    if is_custom(acct) and model is not None:
+        return (acct.get("models") or {}).get(model, model)
+    return model
+
+
 def account_env(acct: dict) -> dict[str, str]:
     """Environment for the Claude CLI so it uses this account."""
     env: dict[str, str] = {}
-    if acct.get("kind") == "api_key":
+    if is_custom(acct):
+        env["ANTHROPIC_BASE_URL"] = str(acct.get("base_url", ""))
+        key = account_key(acct)
+        if key:
+            env["ANTHROPIC_AUTH_TOKEN"] = key
+        env["ANTHROPIC_API_KEY"] = ""
+        models = acct.get("models") or {}
+        for alias in ("haiku", "sonnet", "opus"):
+            if models.get(alias):
+                env[f"ANTHROPIC_DEFAULT_{alias.upper()}_MODEL"] = str(models[alias])
+        if models.get("haiku"):
+            env["ANTHROPIC_SMALL_FAST_MODEL"] = str(models["haiku"])
+        env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+    elif acct.get("kind") == "api_key":
         key = os.environ.get(acct.get("key_env", ""), "")
         if key:
             env["ANTHROPIC_API_KEY"] = key
@@ -618,8 +726,10 @@ def fetch_usage(name: str, timeout: float = 15) -> dict:
     {"five_hour": 0-1, "seven_day": 0-1, "five_hour_resets": str, "seven_day_resets": str} (missing windows left out)."""
     import urllib.error
     import urllib.request
-    if account(name).get("kind") == "api_key":
-        raise UsageUnavailable("API-key accounts have no subscription usage to read")
+    acct = account(name)
+    if not usage_capable(acct):
+        raise UsageUnavailable("custom-provider accounts have no Anthropic usage to read" if is_custom(acct)
+                               else "API-key accounts have no subscription usage to read")
     try:
         oauth = json.loads(credentials_file(name).read_text(encoding="utf-8")).get("claudeAiOauth") or {}
         token = str(oauth["accessToken"])
@@ -665,7 +775,7 @@ def refresh_usage(name: str, min_interval_s: float = 180, force: bool = False) -
     unless forced) and save it as the account's reading with source "api". Returns None on success or when it's not
     due, else the reason it failed; a failure is remembered for the dashboard and leaves the previous (e.g. manual)
     reading in place. A rate-limited (429) answer backs off 2, 4, 8, 15, then 30 minutes (or the service's Retry-After)."""
-    if not usage_auto_enabled() or account(name).get("kind") == "api_key":
+    if not usage_auto_enabled() or not usage_capable(account(name)):
         return None
     usage = account_usage(name)
     last = usage.get("auto") or {}
@@ -2799,6 +2909,38 @@ def usage_tokens(usage) -> dict:
             "cache_read": int(u.get("cache_read_input_tokens") or 0), "cache_write": int(u.get("cache_creation_input_tokens") or 0)}
 
 
+def price_table() -> dict:
+    return settings().get("pricing") or {}
+
+
+def priced_cost(model: str, tokens: dict) -> float | None:
+    """USD for `tokens` (usage_tokens keys) at the settings price table (USD per million tokens); None = model not priced."""
+    row = price_table().get(model) if model else None
+    if not isinstance(row, dict):
+        return None
+    total = sum(float(row.get(k, 0) or 0) * int(tokens.get(k, 0) or 0) for k in ("input", "output", "cache_read", "cache_write"))
+    return round(total / 1_000_000, 6)
+
+
+def call_cost(acct: dict, model: str | None, msg) -> float | None:
+    """Cost of one call: custom accounts are priced from the table (falling back to the CLI's cost), others use the CLI's."""
+    if is_custom(acct):
+        c = priced_cost(resolve_model(acct, model), usage_tokens(msg.usage))
+        if c is not None:
+            return c
+    return msg.total_cost_usd
+
+
+def cost_source(acct: dict, model: str | None) -> dict:
+    """{"cost_source": "pricing"} when call_cost uses the table for this account and model, else {}."""
+    if is_custom(acct) and resolve_model(acct, model) in price_table():
+        return {"cost_source": "pricing"}
+    return {}
+
+
+_NO_COST = object()
+
+
 class Meter:
     """Spend and usage-limit readings: per project (spend) and per account (limits)."""
 
@@ -2849,13 +2991,14 @@ class Meter:
             used = round(max(0.0, pct(after) - pct(before)), 1)
         return {"usage_before": pct(before), "usage_after": pct(after), "usage_used_pct": used}
 
-    def see(self, msg) -> None:
+    def see(self, msg, cost=_NO_COST) -> None:
         if isinstance(msg, RateLimitEvent):
             info = msg.rate_limit_info
             record_rate_limit(self.acct, info)
         if isinstance(msg, ResultMessage):
-            if msg.total_cost_usd:
-                self.state["spent_usd"] = round(self.state.get("spent_usd", 0.0) + msg.total_cost_usd, 4)
+            c = msg.total_cost_usd if cost is _NO_COST else cost
+            if c:
+                self.state["spent_usd"] = round(self.state.get("spent_usd", 0.0) + c, 4)
             totals = self.state.setdefault("tokens", {})
             for k, v in usage_tokens(msg.usage).items():
                 totals[k] = totals.get(k, 0) + v
@@ -2998,8 +3141,11 @@ def options(p: Project, role: str | None = None, log=None, **kw) -> ClaudeAgentO
     # `scratch=False` (the full-access Coworker, which also installs and starts AgentDesk): don't hand the agent the
     # workers' throw-away data home, or whatever it launches would use it instead of the real data.
     scratch = kw.pop("scratch", True)
-    env = {**account_env(p.account), **({"AGENTDESK_HOME": scratch_home(), "TMPDIR": work_tmp()} if scratch else {}),
+    acct = kw.pop("account", None) or p.account
+    env = {**account_env(acct), **({"AGENTDESK_HOME": scratch_home(), "TMPDIR": work_tmp()} if scratch else {}),
            **kw.pop("env", {})}
+    if is_custom(acct) and kw.get("model"):
+        kw["model"] = resolve_model(acct, kw["model"])
     try:
         extra = mcp_servers(p, role, log)
     except Exception as e:  # never break a run over optional config
@@ -3163,16 +3309,18 @@ async def route(p: Project, store: Store, task: Task, meter: Meter) -> dict:
         return {"tier": task.tier, "why": "set in the task file", "brief": task.body, "effort": task.effort}
     _load_sdk()
     r = settings()["router"]
-    opts = options(p, role="router", log=store.log, model=r["model"], max_turns=int(r["max_turns"]), max_budget_usd=float(r["budget_usd"]), cwd=str(p.repo),
+    opts = options(p, role="router", log=store.log, account=role_account(p, r.get("account"), store.log), model=r["model"],
+                   max_turns=int(r["max_turns"]), max_budget_usd=float(r["budget_usd"]), cwd=str(p.repo),
                    allowed_tools=["Read", "Grep", "Glob"], disallowed_tools=["Edit", "Write", "Bash", "PowerShell"],
                    permission_mode="default", setting_sources=["project"], output_format={"type": "json_schema", "schema": ROUTER_SCHEMA})
     result = None
     tok = meter.begin()
     delays, tries = network_delays(), 0
+    r_acct = role_account(p, r.get("account"), lambda *_: None)
     act = Activity(p, task.id, "router")
     act.add("start", tier="router", model=r["model"], effort=r.get("effort"))
     try:
-        result = await _route_loop(p, store, task, meter, opts, r, act, tok, delays)
+        result = await _route_loop(p, store, task, meter, opts, r, act, tok, delays, r_acct)
     finally:
         meter.release(tok)
     if not result or result.get("tier") not in TIER_ORDER:
@@ -3181,19 +3329,21 @@ async def route(p: Project, store: Store, task: Task, meter: Meter) -> dict:
     return result
 
 
-async def _route_loop(p: Project, store: Store, task: Task, meter: Meter, opts, r: dict, act, tok: dict, delays: list) -> dict | None:
+async def _route_loop(p: Project, store: Store, task: Task, meter: Meter, opts, r: dict, act, tok: dict, delays: list, acct: dict | None = None) -> dict | None:
+    acct = acct if acct is not None else p.account
     result, tries = None, 0
     while True:
         try:
             async for msg in query(prompt=ROUTER_PROMPT.format(notes=store.notes(), id=task.id, title=task.title, body=task.body), options=opts):
-                meter.see(msg)
+                cost = call_cost(acct, r["model"], msg) if isinstance(msg, ResultMessage) else None
+                meter.see(msg, cost=cost)
                 act.see(msg)
                 if isinstance(msg, ResultMessage):
                     entry = meter.state["tasks"].setdefault(task.id, {"title": task.title})
                     entry.setdefault("runs", []).append({"tier": "router", "model": r["model"], "effort": r.get("effort"),
-                                                         "cost_usd": msg.total_cost_usd, "turns": msg.num_turns,
+                                                         "cost_usd": cost, "turns": msg.num_turns,
                                                          "error": msg.is_error, "tokens": usage_tokens(msg.usage), "at": dt.datetime.now().isoformat(timespec="seconds"),
-                                                         **meter.end(tok)})
+                                                         **meter.end(tok), **cost_source(acct, r["model"])})
                     store.save(meter.state)
                     if isinstance(msg.structured_output, dict):
                         result = msg.structured_output
@@ -3301,7 +3451,8 @@ async def architect(p: Project, goal: str) -> dict:
     gates = "; ".join(p.cfg.get("gates", {}).get("quick", [])) or "(none)"
     open_tasks = [t for t in load_tasks(p) if state["tasks"].get(t.id, {}).get("status") != "done"]
     queued = "\n".join(f"- {t.id}: {t.title}" + (f" (after {', '.join(t.depends)})" if t.depends else "") for t in open_tasks[:40]) or "(none)"
-    opts = options(p, role="router", log=store.log, model=a["model"], effort=a.get("effort"), max_turns=int(a["max_turns"]),
+    opts = options(p, role="router", log=store.log, account=role_account(p, a.get("account"), store.log), model=a["model"],
+                   effort=a.get("effort"), max_turns=int(a["max_turns"]),
                    max_budget_usd=float(a["budget_usd"]), cwd=str(p.repo), allowed_tools=["Read", "Grep", "Glob"],
                    disallowed_tools=["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "PowerShell"], permission_mode="default",
                    setting_sources=["project"], output_format={"type": "json_schema", "schema": ARCHITECT_SCHEMA})
@@ -3311,15 +3462,17 @@ async def architect(p: Project, goal: str) -> dict:
     store.log(f"architect: designing a plan ({a['model']}{', ' + a['effort'] if a.get('effort') else ''})")
     norm, problems, warnings, cost = None, ["no answer"], [], 0.0
     rounds = max(0, int(a.get("rounds", 3)))
+    a_acct = role_account(p, a.get("account"), lambda *_: None)
     async with ClaudeSDKClient(options=opts) as client:
         for rnd in range(rounds + 1):
             await client.query(message)
             raw = None
             async for msg in client.receive_response():
-                meter.see(msg)
+                mcost = call_cost(a_acct, a["model"], msg) if isinstance(msg, ResultMessage) else None
+                meter.see(msg, cost=mcost)
                 act.see(msg)
                 if isinstance(msg, ResultMessage):
-                    cost += msg.total_cost_usd or 0.0
+                    cost += mcost or 0.0
                     if msg.subtype == "error_max_budget_usd":
                         problems = ["the architect's budget ran out"]
                     if isinstance(msg.structured_output, dict):
@@ -3393,7 +3546,7 @@ def review_cfg() -> dict:
     r = dict(settings().get("review", {}))
     return {"enabled": bool(r.get("enabled", True)), "model": r.get("model") or "sonnet", "effort": r.get("effort") or None,
             "max_turns": int(r.get("max_turns", 20)), "budget_usd": float(r.get("budget_usd", 0.6)),
-            "rounds": max(0, int(r.get("rounds", 1)))}
+            "rounds": max(0, int(r.get("rounds", 1))), "account": str(r.get("account") or "")}
 
 
 def attempt_diff(wt: Path, limit: int = 40000) -> tuple[str, str]:
@@ -3410,26 +3563,30 @@ async def review_attempt(p: Project, store: Store, task: Task, wt: Path, summary
     _load_sdk()
     rc = review_cfg()
     act = Activity(p, task.id, "reviewer")
+    acct = role_account(p, rc["account"], store.log)
     try:
         status, diff = await asyncio.to_thread(attempt_diff, wt)
         prompt = REVIEW_PROMPT.format(id=task.id, title=task.title, body=task.body[:8000], summary=(summary or "")[-4000:],
                                       cut=40000, status=status, diff=diff)
-        opts = options(p, model=rc["model"], effort=rc["effort"], max_turns=rc["max_turns"], max_budget_usd=rc["budget_usd"],
+        opts = options(p, account=acct, model=rc["model"], effort=rc["effort"], max_turns=rc["max_turns"], max_budget_usd=rc["budget_usd"],
                        cwd=str(wt), allowed_tools=["Read", "Grep", "Glob"], permission_mode="default", setting_sources=["project"],
                        disallowed_tools=["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "PowerShell"],
                        output_format={"type": "json_schema", "schema": REVIEW_SCHEMA})
-        act.add("start", tier="review", model=rc["model"], effort=rc["effort"])
+        act.add("start", tier="review", model=resolve_model(acct, rc["model"]), effort=rc["effort"],
+                **({"account": rc["account"]} if rc["account"] else {}))
         tok = meter.begin()
         verdict = None
         try:
             async for msg in query(prompt=prompt, options=opts):
-                meter.see(msg)
+                rcost = call_cost(acct, rc["model"], msg) if isinstance(msg, ResultMessage) else None
+                meter.see(msg, cost=rcost)
                 act.see(msg)
                 if isinstance(msg, ResultMessage):
                     meter.state["tasks"].setdefault(task.id, {}).setdefault("runs", []).append(
-                        {"tier": "review", "model": rc["model"], "effort": rc["effort"], "cost_usd": msg.total_cost_usd,
+                        {"tier": "review", "model": resolve_model(acct, rc["model"]), "effort": rc["effort"],
+                         "account": rc["account"], "cost_usd": rcost,
                          "turns": msg.num_turns, "error": msg.is_error, "tokens": usage_tokens(msg.usage),
-                         "at": dt.datetime.now().isoformat(timespec="seconds"), **meter.end(tok)})
+                         "at": dt.datetime.now().isoformat(timespec="seconds"), **meter.end(tok), **cost_source(acct, rc["model"])})
                     store.save(meter.state)
                     if isinstance(msg.structured_output, dict):
                         verdict = msg.structured_output
@@ -3489,7 +3646,10 @@ async def work(p: Project, store: Store, task: Task, wt: Path, tier: str, brief:
         t["effort"] = effort
     entry = meter.state["tasks"][task.id]
     gate_env = {k: str(v) for k, v in p.cfg.get("gates", {}).get("env", {}).items()}
-    opts = options(p, role="worker", log=store.log, model=t["model"], effort=t.get("effort"), max_turns=int(t["max_turns"]), max_budget_usd=float(t["budget_usd"]),
+    acct_name = str(t.get("account") or "")
+    acct = role_account(p, acct_name, store.log)
+    model = resolve_model(acct, t["model"])
+    opts = options(p, role="worker", log=store.log, account=acct, model=t["model"], effort=t.get("effort"), max_turns=int(t["max_turns"]), max_budget_usd=float(t["budget_usd"]),
                    cwd=str(wt), permission_mode="acceptEdits", setting_sources=["project"], can_use_tool=guard(wt), env=gate_env)
     summary = ""
     message = WORKER_PROMPT.format(id=task.id, title=task.title, brief=brief, body=task.body)
@@ -3507,11 +3667,12 @@ async def work(p: Project, store: Store, task: Task, wt: Path, tier: str, brief:
                     if meter.stop_reason():
                         return False, summary
                     tok = meter.begin()
-                    store.log(f"{task.id}: {tier} ({t['model']}{', ' + t['effort'] if t.get('effort') else ''}) attempt {attempt}")
-                    act.add("start", tier=tier, model=t["model"], effort=t.get("effort"), attempt=attempt)
+                    store.log(f"{task.id}: {tier} ({model}{', ' + t['effort'] if t.get('effort') else ''}) attempt {attempt}")
+                    act.add("start", tier=tier, model=model, effort=t.get("effort"), attempt=attempt)
                     await client.query(message)
                     async for msg in client.receive_response():
-                        meter.see(msg)
+                        wcost = call_cost(acct, t["model"], msg) if isinstance(msg, ResultMessage) else None
+                        meter.see(msg, cost=wcost)
                         act.see(msg)
                         session_id = getattr(msg, "session_id", None) or session_id
                         if isinstance(msg, AssistantMessage):
@@ -3519,13 +3680,14 @@ async def work(p: Project, store: Store, task: Task, wt: Path, tier: str, brief:
                                 if isinstance(b, TextBlock):
                                     summary = b.text
                         if isinstance(msg, ResultMessage):
-                            entry.setdefault("runs", []).append({"tier": tier, "model": t["model"], "effort": t.get("effort"),
-                                                                 "cost_usd": msg.total_cost_usd, "turns": msg.num_turns,
+                            entry.setdefault("runs", []).append({"tier": tier, "model": model, "account": acct_name, "effort": t.get("effort"),
+                                                                 "cost_usd": wcost, "turns": msg.num_turns,
                                                                  "error": msg.is_error, "attempt": attempt, "tokens": usage_tokens(msg.usage),
-                                                                 "at": dt.datetime.now().isoformat(timespec="seconds"), **meter.end(tok)})
+                                                                 "at": dt.datetime.now().isoformat(timespec="seconds"), **meter.end(tok),
+                                                                 **cost_source(acct, t["model"])})
                             try:
                                 run = act.take_stats()
-                                run.update(turns=msg.num_turns, cost_usd=msg.total_cost_usd, duration_ms=msg.duration_ms, tier=tier, attempt=attempt)
+                                run.update(turns=msg.num_turns, cost_usd=wcost, duration_ms=msg.duration_ms, tier=tier, attempt=attempt)
                                 merge_tool_stats(entry, run)
                             except Exception as e:  # stats must never break a run
                                 store.log(f"{task.id}: tool stats failed ({e})")
