@@ -206,8 +206,8 @@ class Gateway:
         defs = self.admin.accounts.list()
         assigned = set(u["accounts"]) if u else set()
         admin_mod.sync_accounts(user_home, sorted(assigned), defs)
-        allowed = {d["key_env"] for d in defs if d["name"] in assigned and d.get("kind") == "api_key" and d.get("key_env")}
-        candidates = {d["key_env"] for d in defs if d.get("kind") == "api_key" and d.get("key_env")} | CREDENTIAL_ENV
+        allowed = {d["key_env"] for d in defs if d["name"] in assigned and d.get("kind") in ("api_key", "custom") and d.get("key_env")}
+        candidates = {d["key_env"] for d in defs if d.get("kind") in ("api_key", "custom") and d.get("key_env")} | CREDENTIAL_ENV
         return sorted(candidates - allowed)
 
     def storage_tool(self, u: dict, *args: str) -> dict:

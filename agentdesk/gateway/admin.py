@@ -21,7 +21,10 @@ from .admin_page import ACCOUNT_PAGE, ADMIN_PAGE
 from .instances import APP, InstanceError
 from .users import ITEM, ROLES, USERNAME, write_atomic
 
-KINDS = ("subscription", "api_key")
+KINDS = ("subscription", "api_key", "custom")
+MODEL_TIERS = ("haiku", "sonnet", "opus")
+MODEL_ID = re.compile(r"[A-Za-z0-9._:/-]{1,80}")
+BASE_URL = re.compile(r"(https://[^\s/]+|http://(localhost|127\.0\.0\.1)(:[0-9]{1,5})?)(/[^\s]*)?")
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 BEGIN = "# >>> agentdesk-gateway accounts (managed by the admin cabinet; edits here are overwritten)\n"
 END = "# <<< agentdesk-gateway accounts\n"
@@ -73,20 +76,40 @@ class AccountStore:
 
     def public(self) -> list[dict]:
         return [{"name": a["name"], "kind": a.get("kind", "subscription"),
-                 "key_env": a.get("key_env", "") if a.get("kind") == "api_key" else "",
-                 "config_dir": a.get("config_dir", "") if a.get("kind") != "api_key" else ""} for a in self.list()]
+                 "key_env": a.get("key_env", "") if a.get("kind") in ("api_key", "custom") else "",
+                 "config_dir": a.get("config_dir", "") if a.get("kind") not in ("api_key", "custom") else "",
+                 **({"base_url": a.get("base_url", ""), "models": dict(a.get("models") or {})}
+                    if a.get("kind") == "custom" else {})} for a in self.list()]
 
-    def put(self, name: str, kind: str, key_env: str = "", config_dir: str = "") -> None:
+    def put(self, name: str, kind: str, key_env: str = "", config_dir: str = "", base_url: str = "",
+            models: dict | None = None, key_file: str = "") -> None:
         if not ITEM.fullmatch(name or ""):
             raise AdminError("account names are letters, digits, . _ - (up to 80)")
         if kind not in KINDS:
-            raise AdminError("kind must be subscription or api_key")
+            raise AdminError("kind must be subscription, api_key or custom")
         entry: dict = {"name": name, "kind": kind}
         if kind == "api_key":
             if not ENV_NAME.fullmatch(key_env or ""):
                 raise AdminError("an API-key account needs the name of the environment variable that holds the key "
                                  "(not the key itself)")
             entry["key_env"] = key_env
+        elif kind == "custom":
+            if not ENV_NAME.fullmatch(key_env or "") or SECRET.search(key_env):
+                raise AdminError("a custom account needs the name of the environment variable that holds the key "
+                                 "(not the key itself)")
+            if not BASE_URL.fullmatch(base_url or "") or len(base_url) > 300:
+                raise AdminError("base_url must be https://... (or http://localhost / http://127.0.0.1)")
+            models = models or {}
+            if not isinstance(models, dict) or not set(models) <= set(MODEL_TIERS) or not all(
+                    isinstance(v, str) and MODEL_ID.fullmatch(v) for v in models.values()):
+                raise AdminError("models: only haiku, sonnet and opus, each a model id (letters, digits, . _ : / -)")
+            key_file = key_file or ""
+            if key_file and (not isinstance(key_file, str) or not key_file.startswith("/") or len(key_file) > 400
+                             or any(ord(c) < 32 or ord(c) == 127 for c in key_file)):
+                raise AdminError("key_file must be an absolute path")
+            entry.update(base_url=base_url, key_env=key_env, models=dict(models))
+            if key_file:
+                entry["key_file"] = key_file
         else:
             if any(ord(c) < 32 for c in config_dir) or len(config_dir) > 400:
                 raise AdminError("bad config folder")
@@ -128,6 +151,12 @@ def sync_accounts(user_home: Path, assigned: list[str], defs: list[dict]) -> Non
         block += f"[[accounts]]\nname = {toml_str(n)}\nkind = {toml_str(d.get('kind', 'subscription'))}\n"
         if d.get("kind") == "api_key":
             block += f"key_env = {toml_str(d['key_env'])}\n\n"
+        elif d.get("kind") == "custom":
+            block += f"base_url = {toml_str(d.get('base_url', ''))}\nkey_env = {toml_str(d.get('key_env', ''))}\n"
+            if d.get("key_file"):
+                block += f"key_file = {toml_str(d['key_file'])}\n"
+            ms = ", ".join(f"{k} = {toml_str(v)}" for k, v in (d.get("models") or {}).items() if k in MODEL_TIERS)
+            block += f"models = {{ {ms} }}\n\n" if ms else "models = {}\n\n"
         else:
             block += f"config_dir = {toml_str(d.get('config_dir', ''))}\n\n"
     if not block and not had:
@@ -262,7 +291,9 @@ class Admin:
     # -- accounts
     def put_account(self, d: dict, by: str) -> None:
         name = str(d.get("name", "")).strip()
-        self.accounts.put(name, str(d.get("kind", "")), str(d.get("key_env", "")).strip(), str(d.get("config_dir", "")).strip())
+        self.accounts.put(name, str(d.get("kind", "")), str(d.get("key_env", "")).strip(), str(d.get("config_dir", "")).strip(),
+                          base_url=str(d.get("base_url", "")).strip(), key_file=str(d.get("key_file", "")).strip(),
+                          models={t: str(d[f"model_{t}"]).strip() for t in MODEL_TIERS if str(d.get(f"model_{t}", "")).strip()})
         self.gw.audit.log("account saved", by=by, account=name)
         self.resync()
 
