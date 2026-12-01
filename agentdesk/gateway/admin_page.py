@@ -110,9 +110,14 @@ ADMIN_PAGE = """<!doctype html>
  <div class="tw"><table><thead><tr><th>Name</th><th>Kind</th><th>Key variable / config folder</th><th></th></tr></thead><tbody id="at"></tbody></table></div></section>
  <section><h2>Add or change an account</h2><div class="row">
   <label>Name<input id="an"></label>
-  <label>Kind<select id="ak"><option value="api_key">API key (env variable)</option><option value="subscription">Login (config folder)</option></select></label>
+  <label>Kind<select id="ak"><option value="api_key">API key (env variable)</option><option value="subscription">Login (config folder)</option><option value="custom">Custom provider</option></select></label>
   <label id="aelab">Key variable name<input id="ae" placeholder="ANTHROPIC_API_KEY_TEAM"></label>
   <label id="adlab" class="hide">Config folder (empty = default login)<input id="ad"></label>
+  <label id="aulab" class="hide">Base URL<input id="au" placeholder="https://api.example.com/anthropic"></label>
+  <label id="aflab" class="hide">Key file (absolute path, optional)<input id="af"></label>
+  <label id="amhlab" class="hide">Haiku model<input id="amh"></label>
+  <label id="amslab" class="hide">Sonnet model<input id="ams"></label>
+  <label id="amolab" class="hide">Opus model<input id="amo"></label>
   <button class="b p" id="asave">Save</button></div></section>
 </div>
 <div id="p-instances" class="hide">
@@ -292,11 +297,12 @@ $("zadd").onclick = async () => {
 async function loadAccounts() {
   const r = await act(() => api("GET", "/admin/api/accounts")); if (!r) return; const tb = $("at"); tb.replaceChildren();
   if (!r.accounts.length) tb.append(el("tr", {}, el("td", { class: "muted", colspan: 4 }, "No accounts defined.")));
-  for (const a of r.accounts) tb.append(el("tr", {}, el("td", {}, a.name), el("td", {}, a.kind === "api_key" ? "API key" : "Login"), el("td", { class: "wrap" }, a.key_env || a.config_dir || "(default login)"),
+  for (const a of r.accounts) tb.append(el("tr", {}, el("td", {}, a.name), el("td", {}, a.kind === "api_key" ? "API key" : a.kind === "custom" ? "Custom" : "Login"), el("td", { class: "wrap" }, a.kind === "custom" ? a.base_url + " \u00b7 " + a.key_env + " \u00b7 " + Object.entries(a.models || {}).map(([k, v]) => k + "=" + v).join(", ") : a.key_env || a.config_dir || "(default login)"),
     el("td", {}, el("button", { class: "b d", onclick: async () => { if (await ask("Delete account " + a.name, "It is taken away from every user it is assigned to.", "Delete", true)) act(async () => { await api("POST", "/admin/api/accounts/" + a.name + "/delete", {}); loadAccounts(); }, "Account deleted"); } }, "Delete"))));
 }
-$("ak").onchange = () => { const k = $("ak").value === "api_key"; $("aelab").classList.toggle("hide", !k); $("adlab").classList.toggle("hide", k); };
-$("asave").onclick = () => act(async () => { await api("POST", "/admin/api/accounts", { name: $("an").value, kind: $("ak").value, key_env: $("ae").value, config_dir: $("ad").value }); $("an").value = $("ae").value = $("ad").value = ""; loadAccounts(); }, "Account saved");
+$("ak").onchange = () => { const v = $("ak").value, c = v === "custom"; $("aelab").classList.toggle("hide", v === "subscription"); $("adlab").classList.toggle("hide", v !== "subscription");
+  for (const i of ["aulab", "aflab", "amhlab", "amslab", "amolab"]) $(i).classList.toggle("hide", !c); };
+$("asave").onclick = () => act(async () => { await api("POST", "/admin/api/accounts", { name: $("an").value, kind: $("ak").value, key_env: $("ae").value, config_dir: $("ad").value, base_url: $("au").value, key_file: $("af").value, model_haiku: $("amh").value, model_sonnet: $("ams").value, model_opus: $("amo").value }); for (const i of ["an", "ae", "ad", "au", "af", "amh", "ams", "amo"]) $(i).value = ""; loadAccounts(); }, "Account saved");
 
 async function loadInstances() {
   const h = await act(() => api("GET", "/admin/api/health"));
