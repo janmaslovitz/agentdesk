@@ -1692,24 +1692,30 @@ async function fetchNotes() {
 }
 
 // The plan card: a draft waits for Approve and start / Edit / Cancel; an approved plan shows progress and Stop.
-let planKey = "";
+let planKey = "", planCollapsed = false;
+function planToggle(v) { planCollapsed = v; planKey = ""; refresh(); }
 function showPlan(plan, running) {
-  const key = JSON.stringify([plan, running]);
+  const key = JSON.stringify([plan, running, planCollapsed]);
   if (key === planKey) return;
   planKey = key;
-  if (!plan) { $("plan").innerHTML = ""; return; }
+  if (!plan) { planCollapsed = false; $("plan").innerHTML = ""; return; }
+  if (planCollapsed) {
+    $("plan").innerHTML = `<div class="approve plan"><div class="h">Plan (${esc(plan.status)}): ${esc(plan.summary)} <span>${plan.tasks.length} task(s)</span> <button onclick="planToggle(false)">Show</button></div></div>`;
+    return;
+  }
   const draft = plan.status === "draft", [lo, hi] = plan.estimate || [0, 0];
   const items = plan.tasks.map(t => `<li><b>${esc(t.id)}</b> ${esc(t.title)} ${draft ? "" : `<span class="st ${esc(t.status)}">${esc(t.status)}</span>`}
     <div class="muted">${esc(t.tier || "tier: router")}${t.depends.length ? " · after " + esc(t.depends.join(", ")) : ""}${t.files?.length ? " · " + esc(t.files.join(", ")) : ""}</div>
     ${draft && t.goal ? `<div class="muted">${esc(t.goal)}</div>` : ""}</li>`).join("");
   const head = draft ? "Plan (draft)" : plan.status === "approved" ? (running ? "Plan running" : "Plan approved") : plan.status === "finished" ? "Plan finished" : "Plan";
-  const buttons = draft
+  const hideBtn = `<button onclick="planToggle(true)">Hide</button>`;
+  const buttons = hideBtn + (draft
     ? `<button class="primary" onclick="planAct('approve')">Approve and start</button><button onclick="planEdit()">Edit</button><button class="danger" onclick="planAct('cancel')">Cancel</button>`
     : plan.status === "approved" && running ? `<button class="danger" onclick="planAct('stop')">Stop</button>`
-    : (plan.status === "approved" ? `<button class="primary" onclick="planAct('start')">Start</button>` : "") + `<button onclick="planAct('close')">Close</button>`;
+    : (plan.status === "approved" ? `<button class="primary" onclick="planAct('start')">Start</button>` : "") + `<button onclick="planAct('close')">Close</button>`);
   const warn = (plan.warnings||[]).length ? `<div class="muted" style="color:var(--warn)">${plan.warnings.map(esc).join("<br>")}</div>` : "";
   $("plan").innerHTML = `<div class="approve plan"><div class="h">${head}: ${esc(plan.summary)} <span>${plan.tasks.length} task(s)${plan.width ? " · up to " + plan.width + " in parallel" : ""}${plan.by === "architect" ? " · by the architect" : ""} · estimated ${money(lo)}–${money(hi)}</span></div>
-    ${warn}<ol>${items}</ol><div class="row">${buttons}</div></div>`;
+    ${warn}<ol style="max-height:30vh;overflow:auto">${items}</ol><div class="row">${buttons}</div></div>`;
 }
 async function answerTask(id) {
   const box = $("answer-" + id), text = (box && box.value || "").trim();
@@ -1721,6 +1727,8 @@ async function answerTask(id) {
 async function planAct(action) {
   const r = await api(`/api/p/${cur}/plan/${action}`, {});
   if (r.error) note(r.error);
+  else if (action === "approve") planCollapsed = true;
+  else if (action === "cancel" || action === "close") planCollapsed = false;
   planKey = ""; await refresh(); refreshAll();
 }
 function planEdit() {
