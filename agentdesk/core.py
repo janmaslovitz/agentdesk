@@ -315,6 +315,30 @@ max_runs_mb = 200
 max_log_mb = 20
 interval_min = 30
 
+# Prices for calls made through custom accounts (e.g. DeepSeek): the CLI's own total_cost_usd uses Anthropic
+# prices, so for these calls the cost is computed from this table instead.
+# СВЕРИТЬ ПРАЙС / verify the price: https://api-docs.deepseek.com/quick_start/pricing
+# Prices are USD per million tokens. Pricing applies only to custom accounts (subscription and api_key
+# accounts keep the CLI's cost). A model missing here falls back to the CLI's cost.
+[pricing."deepseek-chat"]
+input = 0.28
+cache_read = 0.028
+cache_write = 0.28
+output = 0.42
+
+[pricing."deepseek-reasoner"]
+input = 0.28
+cache_read = 0.028
+cache_write = 0.28
+output = 0.42
+
+# placeholder: same values as deepseek-chat until the real price is known
+[pricing."deepseek-flash"]
+input = 0.28
+cache_read = 0.028
+cache_write = 0.28
+output = 0.42
+
 [guard]
 deny = [
   'git\\s+push', 'git\\s+remote', 'gh\\s+(pr|release|repo|api|issue|workflow)', 'git\\s+reset\\s+--hard',
@@ -2885,6 +2909,38 @@ def usage_tokens(usage) -> dict:
             "cache_read": int(u.get("cache_read_input_tokens") or 0), "cache_write": int(u.get("cache_creation_input_tokens") or 0)}
 
 
+def price_table() -> dict:
+    return settings().get("pricing") or {}
+
+
+def priced_cost(model: str, tokens: dict) -> float | None:
+    """USD for `tokens` (usage_tokens keys) at the settings price table (USD per million tokens); None = model not priced."""
+    row = price_table().get(model) if model else None
+    if not isinstance(row, dict):
+        return None
+    total = sum(float(row.get(k, 0) or 0) * int(tokens.get(k, 0) or 0) for k in ("input", "output", "cache_read", "cache_write"))
+    return round(total / 1_000_000, 6)
+
+
+def call_cost(acct: dict, model: str | None, msg) -> float | None:
+    """Cost of one call: custom accounts are priced from the table (falling back to the CLI's cost), others use the CLI's."""
+    if is_custom(acct):
+        c = priced_cost(resolve_model(acct, model), usage_tokens(msg.usage))
+        if c is not None:
+            return c
+    return msg.total_cost_usd
+
+
+def cost_source(acct: dict, model: str | None) -> dict:
+    """{"cost_source": "pricing"} when call_cost uses the table for this account and model, else {}."""
+    if is_custom(acct) and resolve_model(acct, model) in price_table():
+        return {"cost_source": "pricing"}
+    return {}
+
+
+_NO_COST = object()
+
+
 class Meter:
     """Spend and usage-limit readings: per project (spend) and per account (limits)."""
 
@@ -2935,13 +2991,14 @@ class Meter:
             used = round(max(0.0, pct(after) - pct(before)), 1)
         return {"usage_before": pct(before), "usage_after": pct(after), "usage_used_pct": used}
 
-    def see(self, msg) -> None:
+    def see(self, msg, cost=_NO_COST) -> None:
         if isinstance(msg, RateLimitEvent):
             info = msg.rate_limit_info
             record_rate_limit(self.acct, info)
         if isinstance(msg, ResultMessage):
-            if msg.total_cost_usd:
-                self.state["spent_usd"] = round(self.state.get("spent_usd", 0.0) + msg.total_cost_usd, 4)
+            c = msg.total_cost_usd if cost is _NO_COST else cost
+            if c:
+                self.state["spent_usd"] = round(self.state.get("spent_usd", 0.0) + c, 4)
             totals = self.state.setdefault("tokens", {})
             for k, v in usage_tokens(msg.usage).items():
                 totals[k] = totals.get(k, 0) + v
@@ -3259,10 +3316,11 @@ async def route(p: Project, store: Store, task: Task, meter: Meter) -> dict:
     result = None
     tok = meter.begin()
     delays, tries = network_delays(), 0
+    r_acct = role_account(p, r.get("account"), lambda *_: None)
     act = Activity(p, task.id, "router")
     act.add("start", tier="router", model=r["model"], effort=r.get("effort"))
     try:
-        result = await _route_loop(p, store, task, meter, opts, r, act, tok, delays)
+        result = await _route_loop(p, store, task, meter, opts, r, act, tok, delays, r_acct)
     finally:
         meter.release(tok)
     if not result or result.get("tier") not in TIER_ORDER:
@@ -3271,19 +3329,21 @@ async def route(p: Project, store: Store, task: Task, meter: Meter) -> dict:
     return result
 
 
-async def _route_loop(p: Project, store: Store, task: Task, meter: Meter, opts, r: dict, act, tok: dict, delays: list) -> dict | None:
+async def _route_loop(p: Project, store: Store, task: Task, meter: Meter, opts, r: dict, act, tok: dict, delays: list, acct: dict | None = None) -> dict | None:
+    acct = acct if acct is not None else p.account
     result, tries = None, 0
     while True:
         try:
             async for msg in query(prompt=ROUTER_PROMPT.format(notes=store.notes(), id=task.id, title=task.title, body=task.body), options=opts):
-                meter.see(msg)
+                cost = call_cost(acct, r["model"], msg) if isinstance(msg, ResultMessage) else None
+                meter.see(msg, cost=cost)
                 act.see(msg)
                 if isinstance(msg, ResultMessage):
                     entry = meter.state["tasks"].setdefault(task.id, {"title": task.title})
                     entry.setdefault("runs", []).append({"tier": "router", "model": r["model"], "effort": r.get("effort"),
-                                                         "cost_usd": msg.total_cost_usd, "turns": msg.num_turns,
+                                                         "cost_usd": cost, "turns": msg.num_turns,
                                                          "error": msg.is_error, "tokens": usage_tokens(msg.usage), "at": dt.datetime.now().isoformat(timespec="seconds"),
-                                                         **meter.end(tok)})
+                                                         **meter.end(tok), **cost_source(acct, r["model"])})
                     store.save(meter.state)
                     if isinstance(msg.structured_output, dict):
                         result = msg.structured_output
@@ -3402,15 +3462,17 @@ async def architect(p: Project, goal: str) -> dict:
     store.log(f"architect: designing a plan ({a['model']}{', ' + a['effort'] if a.get('effort') else ''})")
     norm, problems, warnings, cost = None, ["no answer"], [], 0.0
     rounds = max(0, int(a.get("rounds", 3)))
+    a_acct = role_account(p, a.get("account"), lambda *_: None)
     async with ClaudeSDKClient(options=opts) as client:
         for rnd in range(rounds + 1):
             await client.query(message)
             raw = None
             async for msg in client.receive_response():
-                meter.see(msg)
+                mcost = call_cost(a_acct, a["model"], msg) if isinstance(msg, ResultMessage) else None
+                meter.see(msg, cost=mcost)
                 act.see(msg)
                 if isinstance(msg, ResultMessage):
-                    cost += msg.total_cost_usd or 0.0
+                    cost += mcost or 0.0
                     if msg.subtype == "error_max_budget_usd":
                         problems = ["the architect's budget ran out"]
                     if isinstance(msg.structured_output, dict):
@@ -3516,14 +3578,15 @@ async def review_attempt(p: Project, store: Store, task: Task, wt: Path, summary
         verdict = None
         try:
             async for msg in query(prompt=prompt, options=opts):
-                meter.see(msg)
+                rcost = call_cost(acct, rc["model"], msg) if isinstance(msg, ResultMessage) else None
+                meter.see(msg, cost=rcost)
                 act.see(msg)
                 if isinstance(msg, ResultMessage):
                     meter.state["tasks"].setdefault(task.id, {}).setdefault("runs", []).append(
                         {"tier": "review", "model": resolve_model(acct, rc["model"]), "effort": rc["effort"],
-                         "account": rc["account"], "cost_usd": msg.total_cost_usd,
+                         "account": rc["account"], "cost_usd": rcost,
                          "turns": msg.num_turns, "error": msg.is_error, "tokens": usage_tokens(msg.usage),
-                         "at": dt.datetime.now().isoformat(timespec="seconds"), **meter.end(tok)})
+                         "at": dt.datetime.now().isoformat(timespec="seconds"), **meter.end(tok), **cost_source(acct, rc["model"])})
                     store.save(meter.state)
                     if isinstance(msg.structured_output, dict):
                         verdict = msg.structured_output
@@ -3608,7 +3671,8 @@ async def work(p: Project, store: Store, task: Task, wt: Path, tier: str, brief:
                     act.add("start", tier=tier, model=model, effort=t.get("effort"), attempt=attempt)
                     await client.query(message)
                     async for msg in client.receive_response():
-                        meter.see(msg)
+                        wcost = call_cost(acct, t["model"], msg) if isinstance(msg, ResultMessage) else None
+                        meter.see(msg, cost=wcost)
                         act.see(msg)
                         session_id = getattr(msg, "session_id", None) or session_id
                         if isinstance(msg, AssistantMessage):
@@ -3617,12 +3681,13 @@ async def work(p: Project, store: Store, task: Task, wt: Path, tier: str, brief:
                                     summary = b.text
                         if isinstance(msg, ResultMessage):
                             entry.setdefault("runs", []).append({"tier": tier, "model": model, "account": acct_name, "effort": t.get("effort"),
-                                                                 "cost_usd": msg.total_cost_usd, "turns": msg.num_turns,
+                                                                 "cost_usd": wcost, "turns": msg.num_turns,
                                                                  "error": msg.is_error, "attempt": attempt, "tokens": usage_tokens(msg.usage),
-                                                                 "at": dt.datetime.now().isoformat(timespec="seconds"), **meter.end(tok)})
+                                                                 "at": dt.datetime.now().isoformat(timespec="seconds"), **meter.end(tok),
+                                                                 **cost_source(acct, t["model"])})
                             try:
                                 run = act.take_stats()
-                                run.update(turns=msg.num_turns, cost_usd=msg.total_cost_usd, duration_ms=msg.duration_ms, tier=tier, attempt=attempt)
+                                run.update(turns=msg.num_turns, cost_usd=wcost, duration_ms=msg.duration_ms, tier=tier, attempt=attempt)
                                 merge_tool_stats(entry, run)
                             except Exception as e:  # stats must never break a run
                                 store.log(f"{task.id}: tool stats failed ({e})")
