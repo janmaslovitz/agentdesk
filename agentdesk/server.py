@@ -1980,7 +1980,7 @@ def usage_loop() -> None:
     while not QUIT.is_set():
         try:
             for a in core.settings().get("accounts", []):
-                if a.get("kind") != "api_key":
+                if core.usage_capable(a):
                     core.refresh_usage(a.get("name", "default"))
         except Exception as e:
             log_error(f"usage reader: {type(e).__name__}: {e}")
@@ -2003,24 +2003,51 @@ def account_rows() -> list[dict]:
         if a.get("kind") == "api_key":
             ready = bool(os.environ.get(a.get("key_env", "")))
             where = f"key from ${a.get('key_env', '')}" + ("" if ready else " (not set)")
+        elif core.is_custom(a):
+            ready = bool(core.account_key(a))
+            where = f"{a.get('base_url', '')} · key from ${a.get('key_env', '')}" + ("" if ready else " (not set)")
         else:
             st = auth_status(a)
             ready = st["connected"] if st["connected"] is not None else ((cfg_dir / ".credentials.json").exists() or sys.platform == "darwin")
             where = str(cfg_dir)
         rows.append({"name": a.get("name"), "kind": a.get("kind", "subscription"), "where": where, "ready": ready,
-                     "email": st["email"] if a.get("kind") != "api_key" else "",
+                     "email": st["email"] if core.usage_capable(a) else "",
                      "usage": core.account_usage(a.get("name", "default")).get("rate_limits", {}),
                      "reading": reading_view(a.get("name", "default")), "max_age_min": core.usage_max_age_min(),
-                     "auto_error": auto_error(a.get("name", "default")) if a.get("kind") != "api_key" else None})
+                     "auto_error": auto_error(a.get("name", "default")) if core.usage_capable(a) else None})
     return rows
 
 
-def add_account(name: str, kind: str, value: str) -> str | None:
+DEFAULT_CUSTOM_MODELS = {"haiku": "deepseek-chat", "sonnet": "deepseek-chat", "opus": "deepseek-reasoner"}
+
+
+def add_account(name: str, kind: str, value: str, base_url: str = "", models: dict | None = None, key_file: str = "") -> str | None:
     if not ID.fullmatch(name):
         return "account names use letters, digits, - and _"
     if any(a.get("name") == name for a in core.settings().get("accounts", [])):
         return "an account with that name exists"
-    if kind == "api_key":
+    if kind == "custom":
+        base_url, key_file = str(base_url or "").strip(), str(key_file or "").strip()
+        if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", value):
+            return "give the NAME of an environment variable holding the key (e.g. DEEPSEEK_API_KEY), not the key itself"
+        if not (base_url.startswith("https://") or base_url.startswith(("http://localhost", "http://127.0.0.1"))) or re.search(r"[\x00-\x20\x7f\"\\]", base_url):
+            return "the base URL must start with https:// (or http://localhost / http://127.0.0.1)"
+        if models is None or models == "":
+            models = {}
+        if not isinstance(models, dict):
+            return "models must be a table of haiku/sonnet/opus ids"
+        if set(models) - {"haiku", "sonnet", "opus"}:
+            return "models may only set haiku, sonnet and opus"
+        for v in models.values():
+            if not isinstance(v, str) or not re.fullmatch(r"[A-Za-z0-9._:/-]{1,80}", v):
+                return "model ids use letters, digits and . _ : / - (up to 80 characters)"
+        models = dict(models) or dict(DEFAULT_CUSTOM_MODELS)
+        if key_file and (not os.path.isabs(key_file) or re.search(r"[\x00-\x1f\x7f]", key_file)):
+            return "the key file must be an absolute path"
+        mt = ", ".join(f"{k} = {core.toml_str(models[k])}" for k in ("haiku", "sonnet", "opus") if k in models)
+        block = (f'\n[[accounts]]\nname = "{name}"\nkind = "custom"\nbase_url = {core.toml_str(base_url)}\nkey_env = "{value}"\n'
+                 + (f'key_file = {core.toml_str(key_file)}\n' if key_file else "") + f"models = {{ {mt} }}\n")
+    elif kind == "api_key":
         if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", value):
             return "give the name of an environment variable holding the key, e.g. ANTHROPIC_API_KEY_WORK"
         block = f'\n[[accounts]]\nname = "{name}"\nkind = "api_key"\nkey_env = "{value}"\n'
@@ -2049,6 +2076,8 @@ class LoginFlow:
         a = core.account(name)
         if a.get("kind") == "api_key":
             raise ValueError("API-key accounts don't log in; set the environment variable instead")
+        if core.is_custom(a):
+            raise ValueError("custom-provider accounts don't log in; set the key's environment variable instead")
         self.name, self.started, self.out = name, time.time(), []
         env = {**os.environ, **core.account_env(a), "BROWSER": "true"}  # never try to open a browser on the server
         cfg = env.get("CLAUDE_CONFIG_DIR")
@@ -2269,7 +2298,7 @@ def project_state(p: core.Project) -> dict:
             "limits": {"run_budget": s["limits"]["run_budget_usd"]},
             "usage": core.account_usage(p.account.get("name", "default")).get("rate_limits", {}),
             "reading": reading_view(p.account.get("name", "default")), "max_age_min": core.usage_max_age_min(),
-            "auto_error": auto_error(p.account.get("name", "default")) if p.account.get("kind") != "api_key" else None,
+            "auto_error": auto_error(p.account.get("name", "default")) if core.usage_capable(p.account) else None,
             "tier_avg": tier_averages(tasks),
             "graph": {"width": gv["width"], "errors": gv["errors"], "conflicts": gv["conflicts"],
                       "max_parallel": core.run_cfg(p)["max_parallel"], "working": sum(1 for t in tasks if t["status"] in ("routing", "working")),
@@ -3311,7 +3340,8 @@ class Handler(BaseHTTPRequestHandler):
                 core.set_autorunner(None, d.get("enabled") is True)
                 return self.json({"ok": True, "enabled": core.autorunner_cfg()["enabled"]})
             if parts == ["api", "accounts"]:
-                err = add_account(str(d.get("name", "")).strip(), str(d.get("kind", "subscription")), str(d.get("value", "")).strip())
+                err = add_account(str(d.get("name", "")).strip(), str(d.get("kind", "subscription")), str(d.get("value", "")).strip(),
+                                  d.get("base_url") or "", d.get("models"), d.get("key_file") or "")
                 return self.json({"error": err} if err else {"ok": True})
             if len(parts) == 4 and parts[:2] == ["api", "accounts"] and parts[3] == "usage":
                 if not any(a.get("name") == parts[2] for a in core.settings().get("accounts", [])):

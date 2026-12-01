@@ -347,9 +347,17 @@ button.sm, .menu > summary { padding: 2px 8px; font-size: 12px; }
 
 <dialog id="dAccount"><h3>Add account</h3>
   <label>Name</label><input id="aName" placeholder="work">
-  <label>Kind</label><select id="aKind" onchange="$('aValueL').textContent = this.value === 'api_key' ? 'Environment variable holding the API key' : 'Login folder (empty: a new folder in AgentDesk data)'">
-    <option value="subscription">Claude subscription (separate login)</option><option value="api_key">API key</option></select>
+  <label>Kind</label><select id="aKind" onchange="aKindChanged()">
+    <option value="subscription">Claude subscription (separate login)</option><option value="api_key">API key</option><option value="custom">Custom provider (Anthropic-compatible, e.g. DeepSeek)</option></select>
   <label id="aValueL">Login folder (empty: a new folder in AgentDesk data)</label><input id="aValue">
+  <div id="aCustom" style="display:none">
+    <label>Base URL</label><input id="aBase" placeholder="https://api.deepseek.com/anthropic">
+    <div class="muted">The variable's NAME (e.g. DEEPSEEK_API_KEY), not the key itself. Never paste a key here.</div>
+    <label>Key file (optional, absolute path of a .env file)</label><input id="aKeyFile" placeholder="/home/me/.env">
+    <label>Model for haiku</label><input id="aMHaiku" placeholder="deepseek-chat">
+    <label>Model for sonnet</label><input id="aMSonnet" placeholder="deepseek-chat">
+    <label>Model for opus</label><input id="aMOpus" placeholder="deepseek-reasoner">
+  </div>
   <div class="row"><button onclick="closeDlg('dAccount')">Cancel</button><button class="primary" onclick="addAccount()">Add</button></div>
 </dialog>
 
@@ -644,8 +652,18 @@ function iShowDone(r) {
   $("iDone").style.display = ""; $("iGo").disabled = false; $("iGo").textContent = "Open project"; $("iGo").onclick = () => closeDlg("dImport"); $("iCancel").textContent = "Close";
   cur = r.slug; localStorage.setItem("agentdesk.project", cur); refreshAll();
 }
+function aKindChanged() {
+  const k = $("aKind").value;
+  $("aValueL").textContent = k === "api_key" ? "Environment variable holding the API key" : k === "custom" ? "Environment variable NAME holding the key (not the key)" : "Login folder (empty: a new folder in AgentDesk data)";
+  $("aCustom").style.display = k === "custom" ? "" : "none";
+}
 async function addAccount() {
-  const r = await api("/api/accounts", {name: $("aName").value, kind: $("aKind").value, value: $("aValue").value});
+  const body = {name: $("aName").value, kind: $("aKind").value, value: $("aValue").value};
+  if (body.kind === "custom") {
+    body.base_url = $("aBase").value.trim(); body.key_file = $("aKeyFile").value.trim();
+    body.models = {}; for (const [k, id] of [["haiku", "aMHaiku"], ["sonnet", "aMSonnet"], ["opus", "aMOpus"]]) if ($(id).value.trim()) body.models[k] = $(id).value.trim();
+  }
+  const r = await api("/api/accounts", body);
   if (r.error) return note(r.error);
   closeDlg("dAccount"); refreshAll();
 }
@@ -702,13 +720,13 @@ async function refreshAllOnce() {
   if (ov.version && $("ver")) $("ver").textContent = `AgentDesk v${ov.version.version}` + (ov.version.commit ? ` · ${ov.version.commit}` : "") + (ov.version.built ? ` · built ${ov.version.built}` : "");
   $("accounts").innerHTML = ov.accounts.map(a => {
     const lims = Object.values(a.usage||{}), u = lims.length ? Math.max(...lims.map(l => l.utilization||0)) : null;
-    return `<div class="acct"><span class="dot${a.ready?" on":""}"></span><b>${esc(a.name)}</b> <span class="muted">${a.kind==="api_key"?"API key":"subscription"}</span>
-      <div class="m" style="color:${a.ready?"var(--ok,#3fb950)":"var(--warn,#d29922)"}">${a.ready?`Connected${a.email?" as "+esc(a.email):""}`:(a.kind==="api_key"?"Key not set":"Not connected")}</div>
+    return `<div class="acct"><span class="dot${a.ready?" on":""}"></span><b>${esc(a.name)}</b> <span class="muted">${a.kind==="api_key"?"API key":a.kind==="custom"?"custom":"subscription"}</span>
+      <div class="m" style="color:${a.ready?"var(--ok,#3fb950)":"var(--warn,#d29922)"}">${a.ready?`Connected${a.email?" as "+esc(a.email):""}`:(a.kind==="api_key"||a.kind==="custom"?"Key not set":"Not connected")}</div>
       <div class="m">${esc(a.where)}</div>
-      <div class="m">${readingText(a.reading, a.max_age_min, a.auto_error)}</div>
-      <div style="margin-top:4px">Current usage: <input id="mu_${esc(a.name)}" type="number" min="0" max="100" step="1" style="width:56px" value="${a.reading&&a.reading.source==="manual"?Math.round(a.reading.utilization*100):""}"> %
-        <button style="padding:2px 8px;font-size:12px" onclick="saveUsage('${esc(a.name)}')">Save</button></div>
-      ${a.kind!=="api_key"?`<button style="margin-top:4px;padding:2px 8px;font-size:12px" onclick="login('${esc(a.name)}')">Log in</button>`:""}</div>`;
+      ${a.kind==="custom"?"":`<div class="m">${readingText(a.reading, a.max_age_min, a.auto_error)}</div>`}
+      ${a.kind==="custom"?"":`<div style="margin-top:4px">Current usage: <input id="mu_${esc(a.name)}" type="number" min="0" max="100" step="1" style="width:56px" value="${a.reading&&a.reading.source==="manual"?Math.round(a.reading.utilization*100):""}"> %
+        <button style="padding:2px 8px;font-size:12px" onclick="saveUsage('${esc(a.name)}')">Save</button></div>`}
+      ${a.kind!=="api_key"&&a.kind!=="custom"?`<button style="margin-top:4px;padding:2px 8px;font-size:12px" onclick="login('${esc(a.name)}')">Log in</button>`:""}</div>`;
   }).join("");
   refresh();
 }
