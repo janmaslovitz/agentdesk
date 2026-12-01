@@ -159,7 +159,14 @@ DEFAULT_SETTINGS = """# AgentDesk settings. Edit here or in the dashboard.
 
 # Accounts the projects can use. kind = "subscription": a Claude login kept in its own folder
 # (empty config_dir = your normal Claude Code login). kind = "api_key": the key is read from the
-# environment variable named in key_env (never stored here).
+# environment variable named in key_env (never stored here). kind = "custom": an Anthropic-compatible provider, e.g.
+#   [[accounts]]
+#   name = "deepseek"
+#   kind = "custom"
+#   base_url = "https://api.deepseek.com/anthropic"
+#   key_env = "DEEPSEEK_API_KEY"   # NAME of the env variable holding the key, never the key
+#   key_file = ""                  # optional dotenv file, read only when key_env is not set
+#   models = { haiku = "deepseek-chat", sonnet = "deepseek-chat", opus = "deepseek-reasoner" }
 [[accounts]]
 name = "default"
 kind = "subscription"
@@ -556,10 +563,70 @@ def account(name: str | None) -> dict:
     return next((a for a in accts if a.get("name") == name), accts[0] if accts else {"name": "default", "kind": "subscription"})
 
 
+def is_custom(acct: dict) -> bool:
+    return acct.get("kind") == "custom"
+
+
+def usage_capable(acct: dict) -> bool:
+    """Only subscription accounts have Anthropic usage to read."""
+    return acct.get("kind") in (None, "", "subscription")
+
+
+def _dotenv_value(path: str, name: str) -> str:
+    try:
+        text = Path(path).expanduser().read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return ""
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        k, sep, v = line.partition("=")
+        if sep and k.strip() == name:
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                v = v[1:-1]
+            return v
+    return ""
+
+
+def account_key(acct: dict) -> str:
+    """The account's key: from the env variable named in key_env, else from the dotenv file key_file. "" if none."""
+    name = acct.get("key_env") or ""
+    if not name:
+        return ""
+    key = os.environ.get(name, "")
+    if not key and acct.get("key_file"):
+        key = _dotenv_value(str(acct["key_file"]), name)
+    return key
+
+
+def resolve_model(acct: dict, model: str | None) -> str | None:
+    """Custom accounts map the model aliases (haiku/sonnet/opus) to the provider's own model names."""
+    if is_custom(acct) and model is not None:
+        return (acct.get("models") or {}).get(model, model)
+    return model
+
+
 def account_env(acct: dict) -> dict[str, str]:
     """Environment for the Claude CLI so it uses this account."""
     env: dict[str, str] = {}
-    if acct.get("kind") == "api_key":
+    if is_custom(acct):
+        env["ANTHROPIC_BASE_URL"] = str(acct.get("base_url", ""))
+        key = account_key(acct)
+        if key:
+            env["ANTHROPIC_AUTH_TOKEN"] = key
+        env["ANTHROPIC_API_KEY"] = ""
+        models = acct.get("models") or {}
+        for alias in ("haiku", "sonnet", "opus"):
+            if models.get(alias):
+                env[f"ANTHROPIC_DEFAULT_{alias.upper()}_MODEL"] = str(models[alias])
+        if models.get("haiku"):
+            env["ANTHROPIC_SMALL_FAST_MODEL"] = str(models["haiku"])
+        env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+    elif acct.get("kind") == "api_key":
         key = os.environ.get(acct.get("key_env", ""), "")
         if key:
             env["ANTHROPIC_API_KEY"] = key
@@ -618,8 +685,10 @@ def fetch_usage(name: str, timeout: float = 15) -> dict:
     {"five_hour": 0-1, "seven_day": 0-1, "five_hour_resets": str, "seven_day_resets": str} (missing windows left out)."""
     import urllib.error
     import urllib.request
-    if account(name).get("kind") == "api_key":
-        raise UsageUnavailable("API-key accounts have no subscription usage to read")
+    acct = account(name)
+    if not usage_capable(acct):
+        raise UsageUnavailable("custom-provider accounts have no Anthropic usage to read" if is_custom(acct)
+                               else "API-key accounts have no subscription usage to read")
     try:
         oauth = json.loads(credentials_file(name).read_text(encoding="utf-8")).get("claudeAiOauth") or {}
         token = str(oauth["accessToken"])
@@ -665,7 +734,7 @@ def refresh_usage(name: str, min_interval_s: float = 180, force: bool = False) -
     unless forced) and save it as the account's reading with source "api". Returns None on success or when it's not
     due, else the reason it failed; a failure is remembered for the dashboard and leaves the previous (e.g. manual)
     reading in place. A rate-limited (429) answer backs off 2, 4, 8, 15, then 30 minutes (or the service's Retry-After)."""
-    if not usage_auto_enabled() or account(name).get("kind") == "api_key":
+    if not usage_auto_enabled() or not usage_capable(account(name)):
         return None
     usage = account_usage(name)
     last = usage.get("auto") or {}
@@ -3000,6 +3069,8 @@ def options(p: Project, role: str | None = None, log=None, **kw) -> ClaudeAgentO
     scratch = kw.pop("scratch", True)
     env = {**account_env(p.account), **({"AGENTDESK_HOME": scratch_home(), "TMPDIR": work_tmp()} if scratch else {}),
            **kw.pop("env", {})}
+    if is_custom(p.account) and kw.get("model"):
+        kw["model"] = resolve_model(p.account, kw["model"])
     try:
         extra = mcp_servers(p, role, log)
     except Exception as e:  # never break a run over optional config
