@@ -208,6 +208,7 @@ effort = "low"
 max_turns = 20
 budget_usd = 0.6
 rounds = 1
+# account = ""   # empty: the project's account; e.g. "deepseek" (the name of an [[accounts]] entry)
 
 # Architect: reads the repository and turns a goal into a dependency graph of tasks (a draft plan you approve).
 # rounds: how many times it may fix the plan after the checks (cycles, files two parallel tasks both touch).
@@ -217,16 +218,19 @@ effort = "high"
 max_turns = 60
 budget_usd = 4.0
 rounds = 3
+# account = ""   # empty: the project's account
 
 [router]
 model = "haiku"
 max_turns = 12
 budget_usd = 0.30
+# account = ""   # empty: the project's account
 
 [tiers.mechanical]
 model = "haiku"
 max_turns = 40
 budget_usd = 1.0
+# account = ""   # empty: the project's account; e.g. "deepseek" (a tier moving up uses its own account setting)
 next = "standard"
 
 [tiers.standard]
@@ -561,6 +565,19 @@ def _toml_cached(path: Path) -> dict:
 def account(name: str | None) -> dict:
     accts = settings().get("accounts", [])
     return next((a for a in accts if a.get("name") == name), accts[0] if accts else {"name": "default", "kind": "subscription"})
+
+
+def role_account(p: "Project", name: str | None, log=None) -> dict:
+    """The account a tier or role runs on: the one named in settings.toml (`account = "..."` under a tier, [review],
+    [router] or [architect]); empty or unknown: the project's own account (an unknown name is logged)."""
+    if not name:
+        return p.account
+    found = next((a for a in settings().get("accounts", []) if a.get("name") == name), None)
+    if found is not None:
+        return found
+    if log:
+        log(f"settings: unknown account {name!r} for a tier or role; using the project's account")
+    return p.account
 
 
 def is_custom(acct: dict) -> bool:
@@ -3067,10 +3084,11 @@ def options(p: Project, role: str | None = None, log=None, **kw) -> ClaudeAgentO
     # `scratch=False` (the full-access Coworker, which also installs and starts AgentDesk): don't hand the agent the
     # workers' throw-away data home, or whatever it launches would use it instead of the real data.
     scratch = kw.pop("scratch", True)
-    env = {**account_env(p.account), **({"AGENTDESK_HOME": scratch_home(), "TMPDIR": work_tmp()} if scratch else {}),
+    acct = kw.pop("account", None) or p.account
+    env = {**account_env(acct), **({"AGENTDESK_HOME": scratch_home(), "TMPDIR": work_tmp()} if scratch else {}),
            **kw.pop("env", {})}
-    if is_custom(p.account) and kw.get("model"):
-        kw["model"] = resolve_model(p.account, kw["model"])
+    if is_custom(acct) and kw.get("model"):
+        kw["model"] = resolve_model(acct, kw["model"])
     try:
         extra = mcp_servers(p, role, log)
     except Exception as e:  # never break a run over optional config
@@ -3234,7 +3252,8 @@ async def route(p: Project, store: Store, task: Task, meter: Meter) -> dict:
         return {"tier": task.tier, "why": "set in the task file", "brief": task.body, "effort": task.effort}
     _load_sdk()
     r = settings()["router"]
-    opts = options(p, role="router", log=store.log, model=r["model"], max_turns=int(r["max_turns"]), max_budget_usd=float(r["budget_usd"]), cwd=str(p.repo),
+    opts = options(p, role="router", log=store.log, account=role_account(p, r.get("account"), store.log), model=r["model"],
+                   max_turns=int(r["max_turns"]), max_budget_usd=float(r["budget_usd"]), cwd=str(p.repo),
                    allowed_tools=["Read", "Grep", "Glob"], disallowed_tools=["Edit", "Write", "Bash", "PowerShell"],
                    permission_mode="default", setting_sources=["project"], output_format={"type": "json_schema", "schema": ROUTER_SCHEMA})
     result = None
@@ -3372,7 +3391,8 @@ async def architect(p: Project, goal: str) -> dict:
     gates = "; ".join(p.cfg.get("gates", {}).get("quick", [])) or "(none)"
     open_tasks = [t for t in load_tasks(p) if state["tasks"].get(t.id, {}).get("status") != "done"]
     queued = "\n".join(f"- {t.id}: {t.title}" + (f" (after {', '.join(t.depends)})" if t.depends else "") for t in open_tasks[:40]) or "(none)"
-    opts = options(p, role="router", log=store.log, model=a["model"], effort=a.get("effort"), max_turns=int(a["max_turns"]),
+    opts = options(p, role="router", log=store.log, account=role_account(p, a.get("account"), store.log), model=a["model"],
+                   effort=a.get("effort"), max_turns=int(a["max_turns"]),
                    max_budget_usd=float(a["budget_usd"]), cwd=str(p.repo), allowed_tools=["Read", "Grep", "Glob"],
                    disallowed_tools=["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "PowerShell"], permission_mode="default",
                    setting_sources=["project"], output_format={"type": "json_schema", "schema": ARCHITECT_SCHEMA})
@@ -3464,7 +3484,7 @@ def review_cfg() -> dict:
     r = dict(settings().get("review", {}))
     return {"enabled": bool(r.get("enabled", True)), "model": r.get("model") or "sonnet", "effort": r.get("effort") or None,
             "max_turns": int(r.get("max_turns", 20)), "budget_usd": float(r.get("budget_usd", 0.6)),
-            "rounds": max(0, int(r.get("rounds", 1)))}
+            "rounds": max(0, int(r.get("rounds", 1))), "account": str(r.get("account") or "")}
 
 
 def attempt_diff(wt: Path, limit: int = 40000) -> tuple[str, str]:
@@ -3481,15 +3501,17 @@ async def review_attempt(p: Project, store: Store, task: Task, wt: Path, summary
     _load_sdk()
     rc = review_cfg()
     act = Activity(p, task.id, "reviewer")
+    acct = role_account(p, rc["account"], store.log)
     try:
         status, diff = await asyncio.to_thread(attempt_diff, wt)
         prompt = REVIEW_PROMPT.format(id=task.id, title=task.title, body=task.body[:8000], summary=(summary or "")[-4000:],
                                       cut=40000, status=status, diff=diff)
-        opts = options(p, model=rc["model"], effort=rc["effort"], max_turns=rc["max_turns"], max_budget_usd=rc["budget_usd"],
+        opts = options(p, account=acct, model=rc["model"], effort=rc["effort"], max_turns=rc["max_turns"], max_budget_usd=rc["budget_usd"],
                        cwd=str(wt), allowed_tools=["Read", "Grep", "Glob"], permission_mode="default", setting_sources=["project"],
                        disallowed_tools=["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "PowerShell"],
                        output_format={"type": "json_schema", "schema": REVIEW_SCHEMA})
-        act.add("start", tier="review", model=rc["model"], effort=rc["effort"])
+        act.add("start", tier="review", model=resolve_model(acct, rc["model"]), effort=rc["effort"],
+                **({"account": rc["account"]} if rc["account"] else {}))
         tok = meter.begin()
         verdict = None
         try:
@@ -3498,7 +3520,8 @@ async def review_attempt(p: Project, store: Store, task: Task, wt: Path, summary
                 act.see(msg)
                 if isinstance(msg, ResultMessage):
                     meter.state["tasks"].setdefault(task.id, {}).setdefault("runs", []).append(
-                        {"tier": "review", "model": rc["model"], "effort": rc["effort"], "cost_usd": msg.total_cost_usd,
+                        {"tier": "review", "model": resolve_model(acct, rc["model"]), "effort": rc["effort"],
+                         "account": rc["account"], "cost_usd": msg.total_cost_usd,
                          "turns": msg.num_turns, "error": msg.is_error, "tokens": usage_tokens(msg.usage),
                          "at": dt.datetime.now().isoformat(timespec="seconds"), **meter.end(tok)})
                     store.save(meter.state)
@@ -3560,7 +3583,10 @@ async def work(p: Project, store: Store, task: Task, wt: Path, tier: str, brief:
         t["effort"] = effort
     entry = meter.state["tasks"][task.id]
     gate_env = {k: str(v) for k, v in p.cfg.get("gates", {}).get("env", {}).items()}
-    opts = options(p, role="worker", log=store.log, model=t["model"], effort=t.get("effort"), max_turns=int(t["max_turns"]), max_budget_usd=float(t["budget_usd"]),
+    acct_name = str(t.get("account") or "")
+    acct = role_account(p, acct_name, store.log)
+    model = resolve_model(acct, t["model"])
+    opts = options(p, role="worker", log=store.log, account=acct, model=t["model"], effort=t.get("effort"), max_turns=int(t["max_turns"]), max_budget_usd=float(t["budget_usd"]),
                    cwd=str(wt), permission_mode="acceptEdits", setting_sources=["project"], can_use_tool=guard(wt), env=gate_env)
     summary = ""
     message = WORKER_PROMPT.format(id=task.id, title=task.title, brief=brief, body=task.body)
@@ -3578,8 +3604,8 @@ async def work(p: Project, store: Store, task: Task, wt: Path, tier: str, brief:
                     if meter.stop_reason():
                         return False, summary
                     tok = meter.begin()
-                    store.log(f"{task.id}: {tier} ({t['model']}{', ' + t['effort'] if t.get('effort') else ''}) attempt {attempt}")
-                    act.add("start", tier=tier, model=t["model"], effort=t.get("effort"), attempt=attempt)
+                    store.log(f"{task.id}: {tier} ({model}{', ' + t['effort'] if t.get('effort') else ''}) attempt {attempt}")
+                    act.add("start", tier=tier, model=model, effort=t.get("effort"), attempt=attempt)
                     await client.query(message)
                     async for msg in client.receive_response():
                         meter.see(msg)
@@ -3590,7 +3616,7 @@ async def work(p: Project, store: Store, task: Task, wt: Path, tier: str, brief:
                                 if isinstance(b, TextBlock):
                                     summary = b.text
                         if isinstance(msg, ResultMessage):
-                            entry.setdefault("runs", []).append({"tier": tier, "model": t["model"], "effort": t.get("effort"),
+                            entry.setdefault("runs", []).append({"tier": tier, "model": model, "account": acct_name, "effort": t.get("effort"),
                                                                  "cost_usd": msg.total_cost_usd, "turns": msg.num_turns,
                                                                  "error": msg.is_error, "attempt": attempt, "tokens": usage_tokens(msg.usage),
                                                                  "at": dt.datetime.now().isoformat(timespec="seconds"), **meter.end(tok)})
