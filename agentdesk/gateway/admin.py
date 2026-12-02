@@ -223,6 +223,7 @@ class Admin:
         from . import shared_accounts as sa
         gw = self.gw
         state = getattr(gw, "shared_state", None) or sa.state_dir(gw.home, gw.cfg)
+        bal = getattr(gw, "balances", None)
         rows = []
         for d in gw.shared_defs():
             u = sa.usage(state, d["name"])
@@ -233,7 +234,8 @@ class Admin:
                          "spent_by_user": u["spent_by_user"], "source": source, "editable": source == "admin",
                          "provider": sa.provider_of(d), "base_url": d.get("base_url", ""),
                          "models": dict(d.get("models") or {}), "tokens_by_user": u["tokens_by_user"],
-                         "totals_by_user": u["totals_by_user"]})
+                         "totals_by_user": u["totals_by_user"],
+                         "balance": bal.get(d["name"]) if bal else None})
         return rows
 
     def server_account_names(self) -> set[str]:

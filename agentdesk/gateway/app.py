@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .. import __version__, reliability, storage as storage_mod
-from . import admin as admin_mod, shared_accounts
+from . import admin as admin_mod, balance as balance_mod, shared_accounts
 from .instances import GATEWAY_HEADER, InstanceError, InstanceManager
 from .sessions import SessionTable, Throttle
 from .users import Audit, UserStore, harden_home
@@ -142,6 +142,7 @@ class Gateway:
             self.instances.extra_env = lambda name, user_home: {
                 **storage_mod.instance_env(home, cfg, user_home), **self.shared_env(name)}
         self.shared_state = shared_accounts.state_dir(home, cfg)
+        self.balances = balance_mod.Balances(self)
         if self.shared_defs():
             self.make_shared_state()
         harden_home(home, not cfg.get("run_as_users"))
@@ -321,6 +322,7 @@ class Gateway:
             try:
                 self.instances.tick()
                 self.sessions.sweep()
+                self.balances.tick()  # provider balances, cached; refreshed off this thread
                 self.storage.tick()  # starts the background disk walker / auto-clean when due; never blocks
             except Exception as e:  # never let supervision die
                 self.audit.log("supervisor error", error=repr(e)[:300])
