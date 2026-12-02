@@ -133,11 +133,15 @@ a shared one. Cooldowns and exhausted marks therefore apply to that user only. A
 variables their instance can read (never stored, see README "Automatic routing and fallback"). The Storage page
 counts these small files with the rest of the user's data.
 
-**Shared accounts** (`[[accounts]]` in server.toml, see README) keep their state in `<server-home>/shared-accounts/`
-(or the folder set by `shared_state_dir`), not in a user's folder. It holds one health state for all users, so a cooldown
-or exhausted mark seen by one user applies to everyone on that account; `spent_by_user` records each user's spend
-against the account's `user_limit_usd` / `user_limits`; and the lock files serialise updates from several instances so
-two of them never write the same file at once. Nothing there holds a key.
+**Shared accounts** (`[[accounts]]` in server.toml and the ones the admin defines on the Accounts tab, see README) keep their
+state in `<server-home>/shared-accounts/` (or the folder set by `shared_state_dir`), not in a user's folder. It holds one health state for all users, so a cooldown or exhausted mark seen by one user applies to everyone on that account.
+`<state_dir>/<name>.json` holds the spend: `spent_by_user` records each user's spend against the account's
+`user_limit_usd` / `user_limits` (a daily limit), and `tokens_by_user` and `totals_by_user` (tokens and cost per user) sit
+next to it. The lock files serialise updates from several instances so two of them never write the same file at once.
+For a DeepSeek account the gateway also writes `<state_dir>/<name>.balance.json`: the provider's balance, fetched only by
+the gateway and cached for `balance_cache_seconds` (default 300). The admin's definitions are kept outside this folder, in
+`<server-home>/shared-accounts.json`, and their keys in `<server-home>/secrets/<name>.key` (0600). Nothing in this folder
+holds a key.
 
 With `run_as_users = true` the instances run as different OS accounts, so the folder must be group-writable by them.
 Put the instance accounts in one group and give that group write access, for example:

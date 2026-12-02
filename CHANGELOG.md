@@ -5,6 +5,19 @@ them under the new version number, tags it and builds the installer (see README,
 
 ## Unreleased
 
+### Added
+- **Shared accounts on the admin page.** The Accounts tab adds, changes and deletes shared server accounts: provider
+  Claude, DeepSeek or Other (DeepSeek fills in its base URL and models), users as a list or `["*"]` for everyone, and a
+  daily limit per user (`user_limit_usd`, `user_limits`). Definitions go to `<server-home>/shared-accounts.json`; keys only
+  to `<server-home>/secrets/<name>.key` (0600, never shown or logged). A key or access change needs a restart of the
+  affected instances, which the page lists. `[[accounts]]` in `server.toml` stay read-only and are listed.
+- **Read-only account view for users in server mode.** A non-admin sees the Accounts and roles dialog read-only; the
+  gateway refuses account, role and routing-policy changes from a non-admin with 403. Desktop mode is unchanged.
+- **Tokens and totals per user** for shared accounts: `tokens_by_user` and `totals_by_user` in `<state_dir>/<name>.json`,
+  next to `spent_by_user`.
+- **DeepSeek balance for shared accounts.** Fetched only by the gateway and cached for `balance_cache_seconds` (default
+  300) in `<state_dir>/<name>.balance.json`. See `docs/SERVER.md` ("Account routing").
+
 
 ## 1.6.3 - 2026-11-20
 

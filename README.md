@@ -91,6 +91,12 @@ Sidebar → Accounts → **Roles** (or **Edit / roles** in an account's row) ope
   Keys are never stored or shown: only the variable name or file path is saved, and the dialog says "key set" or "key not set".
 - **Gateway-managed accounts** (the block marked `agentdesk-gateway` in `settings.toml`) are read-only; the server
   administrator manages them.
+- **Shared server accounts** (see "Shared server accounts" under AgentDesk Server) are listed here as well. The
+  administrator adds and changes the ones defined on the admin page's Accounts tab; the `[[accounts]]` in `server.toml`
+  are read-only here and only listed.
+- **Server mode, user who is not an admin:** the dialog is read-only. The account cards show the status, your own spend
+  and the daily limit left, with no Edit, Delete or Reset buttons and the editing forms hidden. The gateway refuses any
+  change to accounts, roles or the routing policy from a non-admin with 403. Desktop mode is unchanged.
 - **Roles**: `router`, `mechanical`, `standard`, `hard`, `reviewer`, `architect`, `memory`, `coworker`. Each has an
   account select (empty = the project's account) and shows the model alias, the resolved model and the effective
   account. An assignment to an account that no longer exists is marked "unknown". **Save roles** writes
@@ -759,8 +765,21 @@ user could read another user's files on disk; the gateway itself never lets one 
    `agentdesk-users`, or list them). The gateway runs `sudo -n -u agentdesk-<username> -- python -m agentdesk serve ...`.
 4. Or set `run_as = "systemd-run"` when the gateway runs as root: it uses `systemd-run --pipe --uid=agentdesk-<username>`.
 
-**Shared server accounts.** The admin can offer one API account to several users without giving them the key. Define it
-in `server.toml` (restart the gateway after editing):
+**Shared server accounts.** The admin can offer one API account to several users without giving them the key. There are
+two places to define one:
+
+- **Admin page, Accounts tab** (admin only; the "Shared accounts" section). Add, change or delete an account. The provider
+  is Claude, DeepSeek or Other. The DeepSeek template fills in `base_url = "https://api.deepseek.com/anthropic"` and the
+  models (`haiku` and `sonnet` = `deepseek-chat`, `opus` = `deepseek-reasoner`); you can change them. Users is a list of
+  names, or everyone (`users = ["*"]`, the "all users" box). `user_limit_usd` is the daily limit per user, and
+  `user_limits` overrides it for single users. The definition is saved in `<server-home>/shared-accounts.json`. The key
+  is saved only in `<server-home>/secrets/<name>.key` (folder 0700, file 0600). It is write-only: never shown, returned or
+  logged, and the page shows only whether a key is set.
+- **`server.toml`** (`[[accounts]]`, example below; restart the gateway after editing). The admin page lists these with a
+  "server.toml: read-only" badge; they can't be edited or deleted there.
+
+A change of key, or of who may use an account, reaches a running instance only when it starts, so the page lists the
+running instances to restart (**Restart these instances**).
 
 ```toml
 [[accounts]]
@@ -776,13 +795,18 @@ user_limit_usd = 5.0                # spend limit per user
 user_limits = { bob = 2.0 }         # optional per-user overrides
 ```
 
-The key stays on the server: it is read from the gateway's environment or the 0600 `key_file`, and handed only to the
-allowed instances as `AGENTDESK_SHARED_KEY_<NAME>` (here `AGENTDESK_SHARED_KEY_TEAM_DEEPSEEK`). It is never shown in the
+The key stays on the server: for a `server.toml` account it is read from the gateway's environment or the 0600 `key_file`,
+for an admin-defined one from `<server-home>/secrets/<name>.key`, and it is handed only to the allowed instances as `AGENTDESK_SHARED_KEY_<NAME>` (here `AGENTDESK_SHARED_KEY_TEAM_DEEPSEEK`). It is never shown in the
 UI or the API, and never written to state files or logs. Users see only the account's name, strength, status and their
 own spend. A personal account a user defined with the same name wins over the shared one. Unlike the admin-cabinet
 accounts in `<server-home>/accounts.json` (which only name an environment variable and are written into one user's
 `settings.toml`), shared accounts are defined once in `server.toml` and offered to every listed user. Health and spend
 are shared, see `docs/SERVER.md` ("Account routing").
+
+**DeepSeek balance.** For a DeepSeek account only the gateway asks DeepSeek's `/user/balance`, with the account's key. It
+caches the answer for `balance_cache_seconds` (`server.toml`, default 300) in `<state_dir>/<name>.balance.json`, the
+shared accounts' state folder (`<server-home>/shared-accounts/` by default). That file holds no key; instances read it
+and never call the provider. A refresh starts in the background once the cache is older than that.
 
 ## Server (Debian, headless)
 
