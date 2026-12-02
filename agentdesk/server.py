@@ -2100,6 +2100,37 @@ def reading_view(name: str) -> dict | None:
             **{k: r[k] for k in ("five_hour", "seven_day", "five_hour_resets", "seven_day_resets") if k in r}}
 
 
+def health_view(name) -> dict:
+    """acctmgr.health reduced to what the UI shows; an account the user has deleted reads as gone."""
+    if acctmgr.get(name) is None:
+        return {"available": False, "status": "gone", "until": None, "reason": "account no longer exists", "last_error": None}
+    h = acctmgr.health(name)
+    return {k: h.get(k) for k in ("available", "status", "until", "reason", "last_error")}
+
+
+def reset_account(name) -> str | None:
+    """Clear an account's cooldown and exhausted mark. Returns an error text or None."""
+    if not isinstance(name, str) or acctmgr.get(name) is None:
+        return f"no such account: {name}"
+    acctmgr.mark_ok(name)
+    st = acctmgr._load(name)
+    for k in ("exhausted_until", "exhausted_reason"):
+        st.pop(k, None)
+    acctmgr._save(name, st)
+    return None
+
+
+def roles_payload(p=None) -> dict:
+    managed = acct_admin.managed_names()
+    accts = []
+    for a in core.settings().get("accounts", []):
+        cap = acctmgr.capabilities(a)
+        accts.append({"name": a.get("name"), "kind": a.get("kind") or "subscription", "managed": a.get("name") in managed,
+                      "health": health_view(a.get("name")), "strength": cap["strength"], "models": cap["models"]})
+    return {"ok": True, "roles": core.role_rows(p), "accounts": accts, "policy": routing.policy(),
+            "policies": list(routing.POLICIES), "decisions": acctmgr.recent_decisions(20)}
+
+
 def account_rows() -> list[dict]:
     rows = []
     managed = acct_admin.managed_names()
@@ -2121,6 +2152,7 @@ def account_rows() -> list[dict]:
             where = str(cfg_dir)
         rows.append({"name": a.get("name"), "kind": a.get("kind", "subscription"), "where": where, "ready": ready,
                      "managed": a.get("name") in managed, "roles": role_keys.get(a.get("name"), []),
+                     "health": health_view(a.get("name")),
                      "email": st["email"] if core.usage_capable(a) else "",
                      "usage": core.account_usage(a.get("name", "default")).get("rate_limits", {}),
                      "reading": reading_view(a.get("name", "default")), "max_age_min": core.usage_max_age_min(),
@@ -3322,10 +3354,7 @@ class Handler(BaseHTTPRequestHandler):
                 p = core.project(q["p"]) if q.get("p") else None
             except KeyError:
                 p = None
-            managed = acct_admin.managed_names()
-            return self.json({"ok": True, "roles": core.role_rows(p),
-                              "accounts": [{"name": a.get("name"), "kind": a.get("kind") or "subscription", "managed": a.get("name") in managed}
-                                           for a in core.settings().get("accounts", [])]})
+            return self.json(roles_payload(p))
         if len(parts) == 3 and parts[:2] == ["api", "accounts"]:
             view = acct_admin.public_view(urllib.parse.unquote(parts[2]))
             return self.json({"ok": True, "account": view}) if view else self.json({"error": "no such account"}, 404)
@@ -3456,9 +3485,22 @@ class Handler(BaseHTTPRequestHandler):
                                   d.get("base_url") or "", d.get("models"), d.get("key_file") or "")
                 return self.json({"error": err} if err else {"ok": True})
             if parts == ["api", "roles"]:
-                accts = d.get("accounts")
-                err = core.set_role_accounts(accts) if isinstance(accts, dict) else "accounts must be a table of role: account"
-                return self.json({"ok": False, "error": err} if err else {"ok": True, "roles": core.role_rows()})
+                if not any(k in d for k in ("accounts", "policy", "reset")):
+                    return self.json({"ok": False, "error": "accounts must be a table of role: account"})
+                if "accounts" in d:
+                    accts = d.get("accounts")
+                    err = core.set_role_accounts(accts) if isinstance(accts, dict) else "accounts must be a table of role: account"
+                    if err:
+                        return self.json({"ok": False, "error": err})
+                if "policy" in d:
+                    err = routing.set_policy(d.get("policy"))
+                    if err:
+                        return self.json({"ok": False, "error": err, "field": "policy"})
+                if "reset" in d:
+                    err = reset_account(d.get("reset"))
+                    if err:
+                        return self.json({"ok": False, "error": err, "field": "reset"})
+                return self.json(roles_payload())
             if len(parts) == 4 and parts[:2] == ["api", "accounts"] and parts[3] in ("edit", "delete", "test"):
                 name = urllib.parse.unquote(parts[2])
                 if parts[3] == "edit":
