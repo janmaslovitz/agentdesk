@@ -27,7 +27,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import acct_admin, attachments, chat_agents, core, dag, hygiene, projedit, reliability, service
+from . import acct_admin, acctmgr, attachments, chat_agents, core, dag, hygiene, projedit, reliability, routing, service
 
 _SDK_NAMES = ('AgentDefinition', 'AssistantMessage', 'ClaudeSDKClient', 'HookMatcher', 'PermissionResultAllow', 'PermissionResultDeny', 'RateLimitEvent', 'ResultMessage', 'SystemMessage', 'TaskNotificationMessage', 'TaskStartedMessage', 'TextBlock', 'ToolResultBlock', 'ToolUseBlock', 'UserMessage', 'create_sdk_mcp_server')
 
@@ -206,10 +206,19 @@ def valid_memory(text: str) -> bool:
     return all(f"## {s}" in text for s in MEMORY_SECTIONS) and len(text.split()) <= MEMORY_MAX_WORDS
 
 
+def memory_account(p: core.Project, model: str) -> dict:
+    """The account a memory call runs on: the role's own while it is available, else chosen by the routing policy
+    (under policy fixed, exactly core.account_for_role)."""
+    d = routing.choose(p, "memory", model=model, pinned=core.role_account_name("memory"), conservative=True, log=log_error)
+    if d.policy != "fixed":  # the legacy setup logs nothing new
+        routing.log_decision(d, log_error)
+    return d.account
+
+
 async def memory_call(p: core.Project, model: str, prompt: str) -> str:
     """One short call without tools or permission callbacks; its cost is not counted in chat_usage.json."""
     _load_sdk()
-    opts = core.options(p, account=core.account_for_role(p, "memory", log_error), model=model, max_turns=1, allowed_tools=[], disallowed_tools=list(MEMORY_NO_TOOLS), system_prompt="You write concise Markdown memory notes.",
+    opts = core.options(p, account=memory_account(p, model), model=model, max_turns=1, allowed_tools=[], disallowed_tools=list(MEMORY_NO_TOOLS), system_prompt="You write concise Markdown memory notes.",
                         cwd=str(p.dir), permission_mode="default", setting_sources=[])
     out = ""
     async for msg in core.query(prompt=prompt, options=opts):
@@ -678,6 +687,12 @@ class Chat:
         self.note_lock = threading.Lock()
         self.watcher: threading.Thread | None = None
         self.pump: asyncio.Future | None = None  # reads the live session's messages (coworker live mode)
+        self.account_name = ""  # the account the current client was started on (rate-limit readings go to it)
+        self.decision: routing.Decision | None = None
+        self._forced: routing.Decision | None = None  # the account to start the next client on (after a failure)
+        self.live_sent: tuple | None = None  # the live burst's message (text, attachments) until it ends
+        self.live_failure: tuple | None = None  # (kind, detail, message) of a failed live burst, read by the pump
+        self.live_retried = False
         self.drop = False  # the live process hit its spend limit: reconnect (resume) on the next message
         self.last_checkup = 0.0
         self._saved_at = 0.0
@@ -1163,7 +1178,7 @@ class Chat:
         prompt = self.with_memory(prompt + chat_agents.prompt_extra(self.p, "assistant"))
         allowed, disallowed = self._lists("assistant")
         # Only read-only tools go in allowed_tools: anything listed there skips can_use_tool.
-        return core.options(self.p, model=self.model, effort=cs.get("effort") or None, cwd=str(self.p.dir), system_prompt=prompt + ACK_RULE,
+        return core.options(self.p, account=self._pick("assistant").account, model=self.model, effort=cs.get("effort") or None, cwd=str(self.p.dir), system_prompt=prompt + ACK_RULE,
                             max_turns=int(cs["max_turns"]),
                             allowed_tools=allowed, add_dirs=[str(self.p.repo)],
                             mcp_servers={MCP: create_sdk_mcp_server(MCP, tools=self.tools())},
@@ -1185,7 +1200,7 @@ class Chat:
             gate_env = {k: str(v) for k, v in self.p.cfg.get("gates", {}).get("env", {}).items()}
             # Everything is allowed through can_use_tool (no guard, no hook); the project checkout is the working directory.
             prompt = self.with_memory(prompt + coworker_role(self.p.dir, False) + extra)
-            return core.options(self.p, account=core.account_for_role(self.p, "coworker", log_error), scratch=False, model=self.model, effort=cs.get("effort") or None, cwd=str(self.p.repo), system_prompt=prompt + ACK_RULE,
+            return core.options(self.p, account=self._pick("coworker").account, scratch=False, model=self.model, effort=cs.get("effort") or None, cwd=str(self.p.repo), system_prompt=prompt + ACK_RULE,
                                 max_turns=int(cs["max_turns"]), max_budget_usd=budget, resume=self.session_id,
                                 allowed_tools=allowed, add_dirs=[str(self.p.dir), str(Path(self.p.cfg["repo"]["worktrees"]))],
                                 mcp_servers={MCP: create_sdk_mcp_server(MCP, tools=self.tools(approval=False))},
@@ -1198,7 +1213,7 @@ class Chat:
         gate_env = {k: str(v) for k, v in self.p.cfg.get("gates", {}).get("env", {}).items()}
         # Shell, edit and run tools must not go in allowed_tools (that skips can_use_tool, i.e. the guard).
         # No setting_sources: a project's .claude/settings.json could allow commands past the guard.
-        return core.options(self.p, account=core.account_for_role(self.p, "coworker", log_error), model=self.model, effort=cs.get("effort") or None, cwd=str(wt), system_prompt=prompt + ACK_RULE,
+        return core.options(self.p, account=self._pick("coworker").account, model=self.model, effort=cs.get("effort") or None, cwd=str(wt), system_prompt=prompt + ACK_RULE,
                             max_turns=int(cs["max_turns"]), max_budget_usd=budget, resume=self.session_id,
                             allowed_tools=allowed, add_dirs=[str(self.p.dir)],
                             mcp_servers={MCP: create_sdk_mcp_server(MCP, tools=self.tools(approval=False))},
@@ -1212,7 +1227,7 @@ class Chat:
         prompt = PLANNER_PROMPT.format(name=self.p.name, repo=self.p.repo, budget=float(cs["budget_usd"])) + chat_agents.prompt_extra(self.p, "planner")
         allowed, disallowed = self._lists("planner")
         # Read-only plus the planning tools; the permission check and the hook refuse everything else.
-        return core.options(self.p, model=self.model, effort=cs.get("effort") or None, cwd=str(self.p.dir), system_prompt=prompt + ACK_RULE,
+        return core.options(self.p, account=self._pick("planner").account, model=self.model, effort=cs.get("effort") or None, cwd=str(self.p.dir), system_prompt=prompt + ACK_RULE,
                             max_turns=int(cs["max_turns"]), max_budget_usd=float(cs["budget_usd"]), resume=self.session_id,
                             allowed_tools=allowed, add_dirs=[str(self.p.repo)],
                             mcp_servers={MCP: create_sdk_mcp_server(MCP, tools=self.planner_tools())},
@@ -1247,44 +1262,103 @@ class Chat:
     def _answer(self, text: str, tools=(), cost: float = 0.0, tokens: dict | None = None) -> dict:
         return {"text": text, "tools": list(tools), "cost": cost, "tokens": tokens or {}, "model": self.model}
 
+    def _pick(self, mode: str, commit: bool = True) -> routing.Decision:
+        """The account for a client of this mode (conservative: the coworker's own / the project's while available).
+        `commit`: remember it as the account in use (self.account_name), log the decision, and take the account a failover
+        chose for the retry, if there is one."""
+        pinned = core.role_account_name("coworker") if mode == "coworker" else ""
+        d = self._forced if commit and self._forced is not None and self._forced.role == mode else None
+        if d is None:
+            d = routing.choose(self.p, mode, model=self.model or None, pinned=pinned, conservative=True, log=log_error)
+        if commit:
+            self._forced = None
+            self.decision, self.account_name = d, d.name
+            if d.policy != "fixed":
+                routing.log_decision(d, log_error)
+        return d
+
     def _usage_account(self, mode: str) -> dict:
-        """The account a message is billed to: the coworker's own in coworker mode, else the project's."""
-        return core.account_for_role(self.p, "coworker", log_error) if mode == "coworker" else self.p.account
+        """The account a message is billed to: the one the running client was started on, else the one a new client
+        would get (the coworker's own in coworker mode, the project's otherwise)."""
+        d = self.decision
+        if self.client is not None and d is not None and d.role == mode:
+            return d.account
+        return self._pick(mode, commit=False).account
+
+    FAIL_WORDS = {"rate_limit": "usage limit reached", "auth": "authentication failed", "overload": "provider overloaded"}
+
+    def _failover(self, kind: str, detail: str = "") -> bool:
+        """The account in use failed with `kind` (acctmgr.classify_error): mark it and, when the routing policy has another
+        account, note the switch in the chat and make the next client start on it. False: stay on the error as before."""
+        d = self.decision
+        if d is None or routing.policy() == "fixed":
+            return False
+        nxt = routing.next_after_failure(self.p, d, kind, detail, log_error)
+        if nxt is None:
+            return False
+        self.note(f"switched to account {nxt.name}: {d.name}: {self.FAIL_WORDS.get(kind, kind)}")
+        if core.is_custom(d.account) or core.is_custom(nxt.account) or d.account.get("config_dir") != nxt.account.get("config_dir"):
+            self.session_id, self.session_cost = None, 0.0  # the other account cannot resume this session
+        self._forced = nxt
+        return True
 
     async def _ask(self, text: str, attachments_meta: list | None = None) -> dict:
         text += attachments.prompt_block(self.p, attachments_meta)
         mode = core.chat_mode(self.p)
         coworker = mode in AUTONOMOUS  # coworker or planner: per-message budget and the usage pause
-        acct = self._usage_account(mode).get("name", "default")
         gen = self.generation
-        if coworker:
-            await self._close()  # a fresh process per message, so the budget counts this message only
-        client = await self._client(mode)
-        reply, calls, result = [], {}, None
         if mode == "planner":  # the plan may have changed on the dashboard (approved, cancelled, progress)
             text = f"[Plan: {core.plan_brief(self.p)}]\n\n{text}"
-        try:
-            await client.query(text)
-            async for msg in client.receive_response():
-                if isinstance(msg, RateLimitEvent):
-                    core.record_rate_limit(acct, msg.rate_limit_info)
-                elif isinstance(msg, AssistantMessage):
-                    for b in msg.content:
-                        if isinstance(b, TextBlock):
-                            reply.append(b.text)
-                        elif isinstance(b, ToolUseBlock):
-                            name = b.name[len(MCP_PREFIX):] if b.name.startswith(MCP_PREFIX) else b.name
-                            calls[b.id] = {"name": name, "input": tool_summary(b.name, b.input or {}), "output": "", "error": False}
-                elif isinstance(msg, UserMessage) and isinstance(msg.content, list):
-                    for b in msg.content:
-                        if isinstance(b, ToolResultBlock) and b.tool_use_id in calls:
-                            out = result_text(b.content)
-                            calls[b.tool_use_id].update(output=out[:2000] + ("\n…" if len(out) > 2000 else ""), error=bool(b.is_error))
-                elif isinstance(msg, ResultMessage):
-                    result = msg
-        finally:
-            if coworker and self.client is client:
+        self._forced = None
+        retried = False
+        while True:
+            if coworker:
+                await self._close()  # a fresh process per message, so the budget counts this message only
+            client = await self._client(mode)
+            acct = self.account_name or self._usage_account(mode).get("name", "default")
+            reply, calls, result = [], {}, None
+            failure: tuple[str, str] | None = None
+            error: Exception | None = None
+            try:
+                await client.query(text)
+                async for msg in client.receive_response():
+                    if isinstance(msg, RateLimitEvent):
+                        core.record_rate_limit(acct, msg.rate_limit_info)
+                        if str(msg.rate_limit_info.status) == "rejected":
+                            failure = ("rate_limit", f"rate limit rejected ({msg.rate_limit_info.rate_limit_type or 'limit'})")
+                    elif isinstance(msg, AssistantMessage):
+                        for b in msg.content:
+                            if isinstance(b, TextBlock):
+                                reply.append(b.text)
+                            elif isinstance(b, ToolUseBlock):
+                                name = b.name[len(MCP_PREFIX):] if b.name.startswith(MCP_PREFIX) else b.name
+                                calls[b.id] = {"name": name, "input": tool_summary(b.name, b.input or {}), "output": "", "error": False}
+                    elif isinstance(msg, UserMessage) and isinstance(msg.content, list):
+                        for b in msg.content:
+                            if isinstance(b, ToolResultBlock) and b.tool_use_id in calls:
+                                out = result_text(b.content)
+                                calls[b.tool_use_id].update(output=out[:2000] + ("\n…" if len(out) > 2000 else ""), error=bool(b.is_error))
+                    elif isinstance(msg, ResultMessage):
+                        result = msg
+                        if msg.is_error and (kind := acctmgr.classify_error(msg.result)):
+                            failure = (kind, str(msg.result))
+                if failure is not None and result is not None and not result.is_error and reply:
+                    failure = None  # a warning that still ended in an answer
+            except Exception as e:
+                if not retried and gen == self.generation and (kind := acctmgr.classify_error(e)):
+                    failure, error = (kind, str(e)), e
+                else:
+                    raise
+            finally:
+                if coworker and self.client is client:
+                    await self._close()
+            if failure is not None and not retried and gen == self.generation and self._failover(*failure):
+                retried = True  # the same message once more, on the new account
                 await self._close()
+                continue
+            if error is not None:
+                raise error
+            break
         cost, tokens = 0.0, {}
         if result is not None:
             # total_cost_usd is the session's running total (also across a resume): this message is the difference.
@@ -1327,7 +1401,7 @@ class Chat:
                 disallowed.append(entry)
         # The process-wide limit is only a backstop (the CLI counts the spend of the whole process); the bursts are
         # checked when they end, the day's total before each new burst.
-        return core.options(self.p, account=core.account_for_role(self.p, "coworker", log_error), scratch=False, model=self.model, effort=cs.get("effort") or None, cwd=str(self.p.repo),
+        return core.options(self.p, account=self._pick("coworker").account, scratch=False, model=self.model, effort=cs.get("effort") or None, cwd=str(self.p.repo),
                             system_prompt=self.with_memory(prompt) + ACK_RULE, max_turns=int(cs["max_turns"]),
                             max_budget_usd=daily or None, resume=self.session_id,
                             allowed_tools=allowed, add_dirs=[str(self.p.dir), str(Path(self.p.cfg["repo"]["worktrees"]))],
@@ -1388,6 +1462,8 @@ class Chat:
         self.last_event, self.idle_warned = time.time(), False
         if isinstance(msg, RateLimitEvent):
             core.record_rate_limit(acct, msg.rate_limit_info)
+            if str(msg.rate_limit_info.status) == "rejected":
+                self.live_failure = ("rate_limit", f"rate limit rejected ({msg.rate_limit_info.rate_limit_type or 'limit'})", self.live_sent)
         elif isinstance(msg, TaskStartedMessage):  # (these are SystemMessages too: check them first)
             self.note(f"▶ Background task started: {msg.description}")
         elif isinstance(msg, TaskNotificationMessage):
@@ -1427,6 +1503,9 @@ class Chat:
             if done:
                 self._live_add({"role": "assistant", "kind": "live", "text": "", "tools": done})
         elif isinstance(msg, ResultMessage):
+            if msg.is_error and (kind := acctmgr.classify_error(msg.result)):
+                self.live_failure = (kind, str(msg.result), self.live_sent)
+            self.live_sent = None
             self._live_result(msg)
 
     def _live_result(self, msg) -> None:
@@ -1468,7 +1547,8 @@ class Chat:
         """Read every message of the live session until it ends: answers, tool calls, background-task events and
         the turns the CLI starts by itself when a background job finishes."""
         calls = self.live_calls = {}
-        acct = self._usage_account(core.chat_mode(self.p)).get("name", "default")
+        acct = self.account_name or self._usage_account(core.chat_mode(self.p)).get("name", "default")
+        retry = None  # (text, attachments) to send again on another account
         try:
             async for msg in client.receive_messages():
                 if gen != self.generation or self.client is not client:
@@ -1477,12 +1557,21 @@ class Chat:
                     self._live_event(msg, calls, acct)
                 except Exception as e:  # one odd message must not end the session
                     core.Store(self.p).log(f"live chat: could not show a message: {e}")
+                if self.live_failure is not None:
+                    (kind, detail), sent = self.live_failure[:2], self.live_failure[2]
+                    self.live_failure = None
+                    if sent is not None and not self.live_retried and self._failover(kind, detail):
+                        self.live_retried, retry = True, sent
+                        break
                 if self.drop:
                     break
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            if gen == self.generation:
+            sent, kind = self.live_sent, acctmgr.classify_error(e)
+            if gen == self.generation and kind and sent is not None and self.busy and not self.live_retried and self._failover(kind, str(e)):
+                self.live_retried, retry = True, sent
+            elif gen == self.generation:
                 self.note(f"⚠ The live session ended: {e or type(e).__name__}. The next message starts it again.")
         finally:
             if gen == self.generation:
@@ -1495,6 +1584,12 @@ class Chat:
                         await client.disconnect()
                     except Exception:
                         pass
+        if retry is not None and gen == self.generation:
+            self.pump = None
+            try:
+                await self._live_start(*retry)
+            except Exception as e:
+                self.note(f"⚠ Could not start the live session on the other account: {e or type(e).__name__}")
 
     async def _live_send(self, text: str, attachments_meta: list | None = None) -> dict:
         cs = chat_agents.mode_settings(self.p, "coworker")
@@ -1507,15 +1602,20 @@ class Chat:
         if self.drop:
             await self._close()
             self.drop = False
+        self.live_retried, self.live_failure = False, None
+        await self._live_start(text, attachments_meta)
+        return {"started": True, "live": True}
+
+    async def _live_start(self, text: str, attachments_meta: list | None = None) -> None:
         client = await self._client("coworker")
         if self.pump is None or self.pump.done():
             self.pump = asyncio.ensure_future(self._pump(client, self.generation))
         self.busy, self.auto_turn = True, False
         self.last_event, self.idle_warned = time.time(), False
+        self.live_sent = (text, attachments_meta)  # kept until the burst ends, to send again if its account fails
         if not text.startswith("[Scheduled checkup]"):
             self.live_prompt = text  # the memory is updated from it when the burst ends (the plain text)
         await client.query(text + attachments.prompt_block(self.p, attachments_meta))
-        return {"started": True, "live": True}
 
     def inject(self, text: str, label: str) -> None:
         """Wake the live Coworker with a message that is not from the user (a finished run, a checkup)."""
@@ -2000,6 +2100,37 @@ def reading_view(name: str) -> dict | None:
             **{k: r[k] for k in ("five_hour", "seven_day", "five_hour_resets", "seven_day_resets") if k in r}}
 
 
+def health_view(name) -> dict:
+    """acctmgr.health reduced to what the UI shows; an account the user has deleted reads as gone."""
+    if acctmgr.get(name) is None:
+        return {"available": False, "status": "gone", "until": None, "reason": "account no longer exists", "last_error": None}
+    h = acctmgr.health(name)
+    return {k: h.get(k) for k in ("available", "status", "until", "reason", "last_error")}
+
+
+def reset_account(name) -> str | None:
+    """Clear an account's cooldown and exhausted mark. Returns an error text or None."""
+    if not isinstance(name, str) or acctmgr.get(name) is None:
+        return f"no such account: {name}"
+    acctmgr.mark_ok(name)
+    st = acctmgr._load(name)
+    for k in ("exhausted_until", "exhausted_reason"):
+        st.pop(k, None)
+    acctmgr._save(name, st)
+    return None
+
+
+def roles_payload(p=None) -> dict:
+    managed = acct_admin.managed_names()
+    accts = []
+    for a in core.settings().get("accounts", []):
+        cap = acctmgr.capabilities(a)
+        accts.append({"name": a.get("name"), "kind": a.get("kind") or "subscription", "managed": a.get("name") in managed,
+                      "health": health_view(a.get("name")), "strength": cap["strength"], "models": cap["models"]})
+    return {"ok": True, "roles": core.role_rows(p), "accounts": accts, "policy": routing.policy(),
+            "policies": list(routing.POLICIES), "decisions": acctmgr.recent_decisions(20)}
+
+
 def account_rows() -> list[dict]:
     rows = []
     managed = acct_admin.managed_names()
@@ -2021,6 +2152,7 @@ def account_rows() -> list[dict]:
             where = str(cfg_dir)
         rows.append({"name": a.get("name"), "kind": a.get("kind", "subscription"), "where": where, "ready": ready,
                      "managed": a.get("name") in managed, "roles": role_keys.get(a.get("name"), []),
+                     "health": health_view(a.get("name")),
                      "email": st["email"] if core.usage_capable(a) else "",
                      "usage": core.account_usage(a.get("name", "default")).get("rate_limits", {}),
                      "reading": reading_view(a.get("name", "default")), "max_age_min": core.usage_max_age_min(),
@@ -3222,10 +3354,7 @@ class Handler(BaseHTTPRequestHandler):
                 p = core.project(q["p"]) if q.get("p") else None
             except KeyError:
                 p = None
-            managed = acct_admin.managed_names()
-            return self.json({"ok": True, "roles": core.role_rows(p),
-                              "accounts": [{"name": a.get("name"), "kind": a.get("kind") or "subscription", "managed": a.get("name") in managed}
-                                           for a in core.settings().get("accounts", [])]})
+            return self.json(roles_payload(p))
         if len(parts) == 3 and parts[:2] == ["api", "accounts"]:
             view = acct_admin.public_view(urllib.parse.unquote(parts[2]))
             return self.json({"ok": True, "account": view}) if view else self.json({"error": "no such account"}, 404)
@@ -3356,9 +3485,22 @@ class Handler(BaseHTTPRequestHandler):
                                   d.get("base_url") or "", d.get("models"), d.get("key_file") or "")
                 return self.json({"error": err} if err else {"ok": True})
             if parts == ["api", "roles"]:
-                accts = d.get("accounts")
-                err = core.set_role_accounts(accts) if isinstance(accts, dict) else "accounts must be a table of role: account"
-                return self.json({"ok": False, "error": err} if err else {"ok": True, "roles": core.role_rows()})
+                if not any(k in d for k in ("accounts", "policy", "reset")):
+                    return self.json({"ok": False, "error": "accounts must be a table of role: account"})
+                if "accounts" in d:
+                    accts = d.get("accounts")
+                    err = core.set_role_accounts(accts) if isinstance(accts, dict) else "accounts must be a table of role: account"
+                    if err:
+                        return self.json({"ok": False, "error": err})
+                if "policy" in d:
+                    err = routing.set_policy(d.get("policy"))
+                    if err:
+                        return self.json({"ok": False, "error": err, "field": "policy"})
+                if "reset" in d:
+                    err = reset_account(d.get("reset"))
+                    if err:
+                        return self.json({"ok": False, "error": err, "field": "reset"})
+                return self.json(roles_payload())
             if len(parts) == 4 and parts[:2] == ["api", "accounts"] and parts[3] in ("edit", "delete", "test"):
                 name = urllib.parse.unquote(parts[2])
                 if parts[3] == "edit":
