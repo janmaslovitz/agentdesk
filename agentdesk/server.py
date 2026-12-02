@@ -2083,7 +2083,7 @@ def usage_loop() -> None:
     """Reads the real usage of every subscription account about once a minute while the dashboard runs."""
     while not QUIT.is_set():
         try:
-            for a in core.settings().get("accounts", []):
+            for a in core.settings().get("accounts", []):  # personal only; shared usage is the gateway's
                 if core.usage_capable(a):
                     core.refresh_usage(a.get("name", "default"))
         except Exception as e:
@@ -2102,16 +2102,21 @@ def reading_view(name: str) -> dict | None:
 
 def health_view(name) -> dict:
     """acctmgr.health reduced to what the UI shows; an account the user has deleted reads as gone."""
-    if acctmgr.get(name) is None:
+    if not any(a.get("name") == name for a in core.all_accounts()):
         return {"available": False, "status": "gone", "until": None, "reason": "account no longer exists", "last_error": None}
     h = acctmgr.health(name)
-    return {k: h.get(k) for k in ("available", "status", "until", "reason", "last_error")}
+    keys = ("available", "status", "until", "reason", "last_error")
+    if acctmgr.is_shared(name):
+        keys += tuple(k for k in ("user_spent_usd_today", "user_limit_usd") if k in h)
+    return {k: h.get(k) for k in keys}
 
 
 def reset_account(name) -> str | None:
     """Clear an account's cooldown and exhausted mark. Returns an error text or None."""
     if not isinstance(name, str) or acctmgr.get(name) is None:
         return f"no such account: {name}"
+    if acctmgr.is_shared(name):
+        return f"{name} is a server account; ask the server administrator"
     acctmgr.mark_ok(name)
     st = acctmgr._load(name)
     for k in ("exhausted_until", "exhausted_reason"):
@@ -2123,7 +2128,12 @@ def reset_account(name) -> str | None:
 def roles_payload(p=None) -> dict:
     managed = acct_admin.managed_names()
     accts = []
-    for a in core.settings().get("accounts", []):
+    for a in core.all_accounts():
+        if acctmgr.is_shared(a.get("name")):
+            cap = acctmgr.capabilities(a)
+            accts.append({"name": a.get("name"), "shared": True, "managed": True,
+                          "health": health_view(a.get("name")), "strength": cap["strength"]})
+            continue
         cap = acctmgr.capabilities(a)
         accts.append({"name": a.get("name"), "kind": a.get("kind") or "subscription", "managed": a.get("name") in managed,
                       "health": health_view(a.get("name")), "strength": cap["strength"], "models": cap["models"]})
@@ -2138,7 +2148,12 @@ def account_rows() -> list[dict]:
     for r in core.role_rows():
         if r["account"]:
             role_keys.setdefault(r["account"], []).append(r["key"])
-    for a in core.settings().get("accounts", []):
+    for a in core.all_accounts():
+        if acctmgr.is_shared(a.get("name")):
+            rows.append({"name": a.get("name"), "shared": True, "managed": True, "where": "server account",
+                         "ready": acctmgr._has_key(a), "roles": role_keys.get(a.get("name"), []),
+                         "strength": acctmgr.strength(a), "health": health_view(a.get("name"))})
+            continue
         cfg_dir = Path(a["config_dir"]).expanduser() if a.get("config_dir") else Path.home() / ".claude"
         if a.get("kind") == "api_key":
             ready = bool(os.environ.get(a.get("key_env", "")))
@@ -2161,6 +2176,11 @@ def account_rows() -> list[dict]:
 
 
 DEFAULT_CUSTOM_MODELS = {"haiku": "deepseek-chat", "sonnet": "deepseek-chat", "opus": "deepseek-reasoner"}
+
+
+def _shadows(name: str) -> bool:
+    from . import shared_accts
+    return any(a.get("name") == name for a in shared_accts._raw())
 
 
 def add_account(name: str, kind: str, value: str, base_url: str = "", models: dict | None = None, key_file: str = "") -> str | None:
@@ -3356,7 +3376,10 @@ class Handler(BaseHTTPRequestHandler):
                 p = None
             return self.json(roles_payload(p))
         if len(parts) == 3 and parts[:2] == ["api", "accounts"]:
-            view = acct_admin.public_view(urllib.parse.unquote(parts[2]))
+            try:
+                view = acct_admin.public_view(urllib.parse.unquote(parts[2]))
+            except ValueError as e:
+                return self.json({"error": str(e)}, 403)
             return self.json({"ok": True, "account": view}) if view else self.json({"error": "no such account"}, 404)
         if parts == ["api", "gh-accounts"]:  # the gh logins a new project can create its GitHub repository as
             acc = core.gh_accounts("refresh=1" in (urllib.parse.urlparse(self.path).query or ""))
@@ -3483,6 +3506,8 @@ class Handler(BaseHTTPRequestHandler):
             if parts == ["api", "accounts"]:
                 err = add_account(str(d.get("name", "")).strip(), str(d.get("kind", "subscription")), str(d.get("value", "")).strip(),
                                   d.get("base_url") or "", d.get("models"), d.get("key_file") or "")
+                if not err and _shadows(str(d.get("name", "")).strip()):
+                    return self.json({"ok": True, "note": "this account has the same name as a server account and replaces it for you"})
                 return self.json({"error": err} if err else {"ok": True})
             if parts == ["api", "roles"]:
                 if not any(k in d for k in ("accounts", "policy", "reset")):
@@ -3510,8 +3535,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self.json(acct_admin.delete_account(name, d.get("confirm") is True))
                 return self.json(acct_admin.check_connection(name))
             if len(parts) == 4 and parts[:2] == ["api", "accounts"] and parts[3] == "usage":
-                if not any(a.get("name") == parts[2] for a in core.settings().get("accounts", [])):
+                if not any(a.get("name") == parts[2] for a in core.all_accounts()):
                     return self.json({"error": "no such account"}, 404)
+                if acctmgr.is_shared(parts[2]):
+                    return self.json({"error": acct_admin.SHARED_ERR}, 403)
                 try:
                     core.set_manual_usage(parts[2], float(d.get("percent")))
                 except (TypeError, ValueError) as e:
