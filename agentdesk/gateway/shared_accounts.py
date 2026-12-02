@@ -182,3 +182,54 @@ def write_instance_file(user_home: Path, data: dict) -> None:
         os.fsync(f.fileno())
     os.chmod(tmp, 0o644)
     os.replace(tmp, target)
+
+
+def _when(v):
+    """An ISO time or epoch seconds from a state file -> naive local datetime, or None."""
+    import datetime as dt
+    try:
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return dt.datetime.fromtimestamp(v / 1000 if v > 1e11 else v)
+        return dt.datetime.fromisoformat(str(v)).replace(tzinfo=None) if v else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def usage(state_dir, name: str, days: int = 30) -> dict:
+    """Read-only view of <state_dir>/<name>.json (written by acctmgr): the current status and the spend per user,
+    `today` and the last `days` days (`month`). A missing or bad file reads as an idle account with no spend."""
+    import datetime as dt
+    out: dict = {"status": "ok", "spent_by_user": {}, "limits": {}}
+    try:
+        st = json.loads((Path(state_dir) / (re.sub(r"[^A-Za-z0-9_.-]", "_", str(name)) + ".json")).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return out
+    if not isinstance(st, dict):
+        return out
+    now = dt.datetime.now()
+    for key, status in (("exhausted_until", "exhausted"), ("cooldown_until", "cooldown")):
+        t = _when(st.get(key))
+        if t is not None and t > now:
+            out["status"] = status
+            out["until"] = t.isoformat(timespec="seconds")
+            break
+    today = now.date()
+    first = today - dt.timedelta(days=max(int(days), 1) - 1)
+    by = st.get("spent_by_user")
+    for user, per_day in (by.items() if isinstance(by, dict) else ()):
+        t_sum = m_sum = 0.0
+        for day, usd in (per_day.items() if isinstance(per_day, dict) else ()):
+            try:
+                d, v = dt.date.fromisoformat(str(day)), float(usd or 0)
+            except (TypeError, ValueError):
+                continue
+            if v != v or v < 0:
+                continue
+            if d == today:
+                t_sum += v
+            if first <= d <= today:
+                m_sum += v
+        out["spent_by_user"][str(user)] = {"today": round(t_sum, 6), "month": round(m_sum, 6)}
+    if isinstance(st.get("limits"), dict):
+        out["limits"] = dict(st["limits"])
+    return out

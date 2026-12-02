@@ -215,6 +215,20 @@ class Admin:
         self.gw = gw
         self.accounts = AccountStore(gw.home)
 
+    # -- server accounts (server.toml), read-only; never a key, key_file or key_env
+    def shared_accounts(self) -> list[dict]:
+        from . import shared_accounts as sa
+        gw = self.gw
+        state = getattr(gw, "shared_state", None) or sa.state_dir(gw.home, gw.cfg)
+        rows = []
+        for d in gw.cfg.get("accounts") or []:
+            u = sa.usage(state, d["name"])
+            rows.append({"name": d["name"], "kind": d["kind"], "strength": d.get("strength"), "users": list(d.get("users") or []),
+                         "user_limit_usd": d.get("user_limit_usd"), "user_limits": dict(d.get("user_limits") or {}),
+                         "has_key": bool(sa.resolve_key(d)), "status": u["status"], "until": u.get("until"),
+                         "spent_by_user": u["spent_by_user"]})
+        return rows
+
     # -- users
     def user_rows(self) -> list[dict]:
         running = {i["username"] for i in self.gw.instances.status()}
@@ -424,6 +438,8 @@ def route_api(h, ad: Admin, user: dict, parts: list[str]) -> None:
 
     n = len(parts)
     head = parts[0]
+    if head == "shared-accounts" and n == 1 and get:
+        return h.json({"accounts": ad.shared_accounts()})
     if head == "users":
         if n == 1 and get:
             return h.json({"users": ad.user_rows(), "accounts": ad.accounts.public(), "me": by})
