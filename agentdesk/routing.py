@@ -107,7 +107,19 @@ def choose(p, role: str, *, tier: str | None = None, model: str | None = None, p
                         project=getattr(p, "slug", None))
 
     if pol == "fixed":
-        return make(core.role_account(p, pinned, log), "fixed", [])
+        acct = core.role_account(p, pinned, log)
+        name = acct.get("name")
+        if name and acctmgr.is_shared(name) and acctmgr.health(name, now).get("status") == "user_limit":
+            own = p.account
+            if own.get("name") != name and acctmgr.is_available(own.get("name"), now):
+                reason = f"user limit reached on {name}; using the project's account"
+                if log:
+                    log(f"routing: {reason}")
+                return make(own, reason, [])
+            if log:
+                log(f"routing: user limit reached on {name}; no other account available, keeping it")
+            return make(acct, f"fixed (user limit reached on {name})", [])
+        return make(acct, "fixed", [])
 
     pin = acctmgr.get(pinned) if pinned else None
     if pinned and pin is None and log:
