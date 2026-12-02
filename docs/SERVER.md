@@ -133,6 +133,28 @@ a shared one. Cooldowns and exhausted marks therefore apply to that user only. A
 variables their instance can read (never stored, see README "Automatic routing and fallback"). The Storage page
 counts these small files with the rest of the user's data.
 
+**Shared accounts** (`[[accounts]]` in server.toml, see README) keep their state in `<server-home>/shared-accounts/`
+(or the folder set by `shared_state_dir`), not in a user's folder. It holds one health state for all users, so a cooldown
+or exhausted mark seen by one user applies to everyone on that account; `spent_by_user` records each user's spend
+against the account's `user_limit_usd` / `user_limits`; and the lock files serialise updates from several instances so
+two of them never write the same file at once. Nothing there holds a key.
+
+With `run_as_users = true` the instances run as different OS accounts, so the folder must be group-writable by them.
+Put the instance accounts in one group and give that group write access, for example:
+
+```
+sudo groupadd agentdesk-users            # if it does not exist yet
+sudo usermod -aG agentdesk-users agentdesk-alice
+sudo usermod -aG agentdesk-users agentdesk-bob
+sudo mkdir -p /srv/agentdesk/shared-accounts
+sudo chown -R agentdesk:agentdesk-users /srv/agentdesk/shared-accounts   # the gateway's user owns it, the group writes
+sudo chmod -R 2775 /srv/agentdesk/shared-accounts   # group read/write, setgid so new files keep the group
+```
+
+The per-user limit is enforced by the instances: each instance checks `spent_by_user` before a call and records the
+cost after it, so a limit can be exceeded by at most the calls already running when it is reached. The gateway does not
+meter spend itself.
+
 ### Build output and worktrees (on by default on the server)
 
 The server writes these [hygiene] values into each instance's policy. They beat the user's `settings.toml`; a
