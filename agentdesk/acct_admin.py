@@ -91,6 +91,14 @@ def managed_names(text: str | None = None) -> set[str]:
     return {b["name"] for b in _blocks(text) if b["managed"]}
 
 
+SHARED_ERR = "server account, read-only"
+
+
+def _shared(name) -> bool:
+    from . import shared_accts
+    return shared_accts.is_shared(name)
+
+
 def _find(name: str) -> dict | None:
     return next((a for a in core.settings().get("accounts", []) if a.get("name") == name), None)
 
@@ -130,6 +138,8 @@ def check_fields(kind: str, value: str, base_url: str = "", models: dict | None 
 
 def public_view(name: str) -> dict | None:
     """What the dashboard may show of an account. Never the key: only whether it is set."""
+    if _shared(name):
+        raise ValueError(SHARED_ERR)
     a = _find(name)
     if a is None:
         return None
@@ -182,6 +192,8 @@ def _models_inline(models: dict) -> str:
 def update_account(name: str, fields: dict) -> str | None:
     """Change an existing account in settings.toml, rewriting only its own `[[accounts]]` block. Name and kind stay.
     custom: base_url, key_env, key_file, models; api_key: key_env; subscription: config_dir. Error text or None."""
+    if _shared(name):
+        return SHARED_ERR
     if not isinstance(fields, dict):
         return "fields must be a table"
     text = _read()
@@ -275,6 +287,8 @@ def account_uses(name: str) -> dict:
 def delete_account(name: str, confirm: bool = False) -> dict:
     """Remove an account's block. Role assignments that point at it are reset to "" (the project's account);
     projects are only reported (they keep the name and fall back as they do for any unknown account)."""
+    if _shared(name):
+        return {"ok": False, "error": SHARED_ERR}
     text = _read()
     block = next((b for b in _blocks(text) if b["name"] == name), None)
     if block is None or _find(name) is None:
@@ -350,6 +364,8 @@ def check_connection(name: str, opener=None, timeout: float = 15) -> dict:
     def result(ok: bool, status, message: str, key: str = "") -> dict:
         return {"ok": ok, "status": status, "message": _clean(message, key), "ms": int((time.monotonic() - t0) * 1000)}
 
+    if _shared(name):
+        return result(False, None, SHARED_ERR)
     a = _find(name)
     if a is None:
         return result(False, None, f"no account {name!r}")
