@@ -125,6 +125,14 @@ Everything in `<server-home>/users/<name>/`: repositories (`repos/`), project da
 run timelines, reports, logs), worktrees, build output, per-user caches. Links are never followed, so the shared
 caches linked into a user's `cargo-home/` / `gradle-home/` are counted once, under the server's caches.
 
+### Account routing
+
+Each user has their own accounts, routing state and decisions: the health files (`accounts/health/<name>.json`) and the
+routing log (`accounts/health/decisions.jsonl`) live in that user's data folder, `<server-home>/users/<name>/`, not in
+a shared one. Cooldowns and exhausted marks therefore apply to that user only. A user's keys are the environment
+variables their instance can read (never stored, see README "Automatic routing and fallback"). The Storage page
+counts these small files with the rest of the user's data.
+
 ### Build output and worktrees (on by default on the server)
 
 The server writes these [hygiene] values into each instance's policy. They beat the user's `settings.toml`; a

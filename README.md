@@ -109,6 +109,112 @@ Coworker (there is no threshold); Anthropic's own limit still applies. Only the 
 arrived during the run). The dashboard shows per task "used about X% of your window" and, above
 the task list, the average per tier.
 
+### Automatic routing and fallback
+
+By default nothing is automatic: every tier and role runs on its configured `account` (else the project's), as it
+always has. The `[routing]` table in `settings.toml` lets AgentDesk choose the account per call instead. Each call is
+routed to one of the `[[accounts]]` that is **available** (not in cooldown, not out of quota, not failing), serves the
+model the call needs, and is strong enough for the tier or role.
+
+```toml
+[routing]
+policy = "fixed"            # "fixed" (default), "cheapest-capable", "prefer-claude" or "prefer-cheap"
+fallback = true             # a pinned call may move to another account while its own one is unavailable
+exhaust_at = 0.98           # usage fraction (0..1) from which an account counts as exhausted
+min_strength = { mechanical = "weak", standard = "standard", hard = "strong", reviewer = "standard" }
+auth_cooldown_min = 60      # after a failed login: how long the account is set aside
+overload_cooldown_s = 120   # after "overloaded": how long the account is set aside
+exhausted_default_min = 60  # an exhausted account with no known reset time: how long it stays set aside
+```
+
+| Policy | What a call gets |
+|---|---|
+| `fixed` | Exactly the old behaviour: the configured account (role or tier `account`, else the project's). Nothing is chosen or replaced. |
+| `cheapest-capable` | The cheapest available account that serves the model and is at least the tier's/role's `min_strength`. Cost comes from the `[pricing]` table; an account whose model has no price sorts last. |
+| `prefer-claude` | Claude accounts (subscription, API key) first, custom accounts as the fallback; only accounts strong enough for the tier/role. |
+| `prefer-cheap` | Custom accounts and priced accounts first, cheapest first, whatever their strength. |
+
+`min_strength` sets, per tier or role, the weakest account strength that may be chosen. Defaults: `mechanical`
+weak, `router` weak, `memory` weak, `standard` standard, `reviewer` standard, `coworker` standard, `hard` strong,
+`architect` strong. Other keys default to weak.
+
+`fallback` (default `true`) only matters for a **pinned** call (see below). With `false`, a pinned call stays on
+its account while that one is unavailable (the call then fails there, as under `fixed`). Under any policy other than
+`fixed`, a call that hits a usage limit, a login failure or an overload is moved at once to the next account the
+policy offers, and the failing account is set aside: a usage limit marks it exhausted until its reset (or
+`exhausted_default_min`), a login failure sets it aside for `auth_cooldown_min`, an overload for
+`overload_cooldown_s`.
+
+**Per-account keys** (in each `[[accounts]]` entry):
+- `strength` = `"weak"`, `"standard"` or `"strong"`. Default: `standard` for custom accounts, `strong` for the others.
+- `auto` = `true` (default) or `false`. `false` means routing never picks the account by itself; it is used only
+  when a tier, role or task names it.
+
+A **custom** account serves only the aliases mapped in its `models` table. With `models = { haiku = "deepseek-chat" }`
+it is offered for `haiku` calls and never for `sonnet` or `opus`. Claude accounts serve every alias.
+
+**Pinning.** An `account` names the account a call must use, and it is decided ahead of the policy:
+- a role's or tier's `account`, in its table in `settings.toml` (for example `[tiers.hard]`, or `[review]`);
+- the `account = "..."` line in a task's `+++` header.
+
+A pinned call uses its account while that is available. If it is not, `fallback = true` lets it move to another
+account. An unknown account name is logged and the call is routed by the policy.
+
+**Conservative fallback for chat, Coworker and memory.** These calls (the chat modes, the Coworker and memory)
+keep their account: their pinned `account`, else the project's, while it is available. They move to another account
+only when it is unavailable, and then by the policy. They never switch just because a cheaper account exists, so a
+conversation does not change model family halfway through.
+
+**Worked example: DeepSeek for the cheap work.** Add a custom account (its key is read from the environment
+variable named in `key_env`; the key itself is never written to `settings.toml`):
+
+```toml
+[[accounts]]
+name = "deepseek"
+kind = "custom"
+base_url = "https://api.deepseek.com/anthropic"
+key_env = "DEEPSEEK_API_KEY"
+models = { haiku = "deepseek-chat", sonnet = "deepseek-chat", opus = "deepseek-reasoner" }
+strength = "standard"       # the default for a custom account; set it to say so
+auto = true
+
+[routing]
+policy = "cheapest-capable"
+```
+
+With that, the work is split like this:
+- **Mechanical** calls (`haiku`, `min_strength` weak) go to `deepseek`, the cheapest capable account.
+- **Hard** calls (`min_strength` strong) stay on Claude, because `deepseek` is only `standard`.
+- **Standard** and **reviewer** calls (`min_strength` standard) can go to either; `cheapest-capable` picks `deepseek`
+  while it is available.
+- **When Claude's limit is hit**, a running call is moved to `deepseek` if its tier is allowed there, and later calls
+  of that tier go there too. Hard calls have no strong account left, so they stay on Claude (the configured account). To let them use DeepSeek,
+  set `min_strength = { hard = "standard" }` in `[routing]`; their quality then depends on DeepSeek's model.
+
+**Where the state lives.** AgentDesk keeps this in your data folder (on a server, in `<server-home>/users/<name>/`):
+- `accounts/health/<name>.json`: one file per account with its cooldown, its exhausted mark and reason, its last
+  error and its daily spend. The **Reset** button clears the cooldown and the exhausted mark.
+- `accounts/health/decisions.jsonl`: the last 200 routing decisions (time, project, task, role, tier, account,
+  model, policy, pinned, reason, and the account a fallback came from).
+- `agentdesk.log`: one line per decision, `routing: <role>/<tier> -> <account> (<model>) policy=<policy> reason=<why>`.
+- Each run record: `account` (the account the call ran on; under `fixed` it is the configured one, empty = the
+  project's) and `routing` (the reason for the choice, such as `pinned`, `conservative: keeping the project's
+  account`, or `<account> unavailable; fallback by <policy>`).
+
+**Dashboard.** Sidebar → Accounts → **Roles** opens **Accounts and roles**:
+- **Routing policy**: choose a policy and press **Save policy** (it writes `policy` under `[routing]`).
+- Each account row shows its health: available, the cooldown or exhausted state with its end time, and the last
+  error. **Reset** clears a cooldown or exhausted mark.
+- **Last routing decisions**: the 20 newest decisions.
+
+The same data is served by `/api/roles`. A `GET` returns `policy` (the current one), `policies` (all four names),
+`accounts` (each with `health` = `available`, `status`, `until`, `reason`, `last_error`, plus `strength` and
+`models`), `roles` and `decisions` (the 20 newest). A `POST` with `{"policy": "..."}` sets the policy, and
+`{"reset": "<account>"}` clears that account's cooldown and exhausted mark.
+
+Keys are never stored: an account keeps only the name of the environment variable (`key_env`) or the path of a key
+file, and the dashboard says "key set" or "key not set".
+
 ## Projects
 
 Sidebar → Projects → **+ Add**: name, the repository folder (a git repo), the branch tasks start
