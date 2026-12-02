@@ -135,14 +135,32 @@ def _dotenv_value(path: str, name: str) -> str:
 
 
 def resolve_key(d: dict) -> str:
-    """The key: the environment variable key_env, else its line in the dotenv key_file, else "". Never logged."""
+    """The key: the environment variable key_env, else its line in the dotenv key_file, else the content of
+    secret_file (an admin-managed account), else "". Never logged."""
     name = d.get("key_env") or ""
-    if not name:
-        return ""
-    key = os.environ.get(name, "")
-    if not key and d.get("key_file"):
+    key = os.environ.get(name, "") if name else ""
+    if not key and name and d.get("key_file"):
         key = _dotenv_value(str(d["key_file"]), name)
+    if not key and d.get("secret_file"):
+        try:
+            key = Path(str(d["secret_file"])).read_text(encoding="utf-8").strip()
+        except (OSError, ValueError):
+            key = ""
     return key
+
+
+def provider_of(d: dict) -> str:
+    """'claude' | 'deepseek' | 'other': the stored provider of an admin account, else told from the def."""
+    if d.get("provider") in ("claude", "deepseek", "other"):
+        return d["provider"]
+    from urllib.parse import urlsplit
+    try:
+        host = (urlsplit(str(d.get("base_url") or "")).hostname or "").lower()
+    except ValueError:
+        host = ""
+    if host == "api.deepseek.com":
+        return "deepseek"
+    return "claude" if d.get("kind") == "api_key" else "other"
 
 
 def state_dir(home: Path, cfg: dict) -> Path:
@@ -155,7 +173,7 @@ def instance_file(defs: list[dict], username: str, state: Path) -> dict:
     for d in allowed(defs, username):
         limits = d.get("user_limits") or {}
         limit = limits.get(username, d.get("user_limit_usd"))
-        a: dict = {"name": d["name"], "kind": d["kind"]}
+        a: dict = {"name": d["name"], "kind": d["kind"], "provider": provider_of(d)}
         if d["kind"] == "custom":
             a["base_url"] = d["base_url"]
         a["models"] = dict(d.get("models") or {})

@@ -36,6 +36,7 @@ DEFAULTS: dict = {
     "min_free_gb": 1.0,            # the watchdog stops pinging (systemd restarts the service) below this much free disk
     "accounts": [],                # shared accounts for everyone / chosen users: [[accounts]] tables (see EXAMPLE)
     "shared_state_dir": "",        # where instances keep the shared accounts' usage (default <home>/shared-accounts)
+    "balance_cache_seconds": 300,  # how long a provider balance (DeepSeek /user/balance) is cached
     **storage.DEFAULTS,            # disk budget, quotas, build cleanup, shared caches (docs/SERVER.md, "Disk budget")
 }
 
