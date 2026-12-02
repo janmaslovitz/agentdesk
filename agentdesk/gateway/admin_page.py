@@ -49,6 +49,20 @@ dialog::backdrop{background:rgba(0,0,0,.4)}
 .ubar{display:inline-block;width:70px;height:7px;border-radius:4px;background:var(--chip);overflow:hidden;vertical-align:middle;margin-right:6px}
 .ubar i{display:block;height:100%;background:var(--ok)}.ubar i.warn{background:var(--warn)}.ubar i.bad{background:var(--bad)}
 th.sort{cursor:pointer}th.sort:hover{color:var(--text)}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px}
+.card{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px 12px;min-width:0}
+.card h3{font-size:14px;margin:0 0 6px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;overflow-wrap:anywhere}
+.card .meta{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:center;margin:4px 0;font-size:13px}
+.card table{font-size:12px}.card td,.card th{padding:3px 6px}
+.badge{display:inline-block;padding:1px 8px;border-radius:10px;border:1px solid var(--line);background:var(--chip);color:var(--text);font-size:12px}
+.badge.ro{color:var(--muted)}.badge.adm{color:var(--accent);border-color:var(--accent)}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--muted);vertical-align:middle;margin-right:4px}
+.dot.ok{background:var(--ok)}.dot.warn{background:var(--warn)}.dot.bad{background:var(--bad)}
+.rbar{display:block;width:100%;min-width:70px;height:7px;border-radius:4px;background:var(--chip);overflow:hidden}
+.rbar i{display:block;height:100%;background:var(--ok)}.rbar i.warn{background:var(--warn)}.rbar i.bad{background:var(--bad)}
+.card .act{display:flex;gap:6px;margin-top:8px}
+.ulist{display:flex;flex-wrap:wrap;gap:4px 12px;max-height:140px;overflow:auto;padding:4px 0}
+input:focus-visible,select:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 """
 
 COMMON_JS = """
@@ -105,14 +119,26 @@ ADMIN_PAGE = """<!doctype html>
   <label>Project name (optional)<input id="zn"></label><button class="b p" id="zadd">Upload and add</button></div></section>
 </div>
 <div id="p-accounts" class="hide">
- <section><h2>Claude accounts</h2><p class="muted">Keys are never stored or shown here: an API-key account names the environment
+ <section><h2>Shared accounts</h2><p class="muted">Accounts from server.toml are read-only; the ones managed here can be edited. Spend is per user, in USD. Keys are never shown.</p>
+ <div class="cards" id="scards" aria-live="polite"></div></section>
+ <section id="sform"><h2 id="sftitle">Add or change a shared account</h2><div class="row">
+  <label>Name<input id="sn" autocomplete="off"></label>
+  <label>Provider<select id="sp"><option value="claude">Claude</option><option value="deepseek">DeepSeek</option><option value="other">Другой (Other)</option></select></label>
+  <label>Strength<select id="ss"><option value="">(default)</option><option>weak</option><option selected>standard</option><option>strong</option></select></label>
+  <label>Daily limit per user, USD (empty = none)<input id="sl" inputmode="decimal" autocomplete="off"></label></div>
+  <div class="row" id="sburl"><label id="sulab">Base URL<input id="su" placeholder="https://api.example.com/anthropic" autocomplete="off"></label>
+  <label id="shlab">Haiku model<input id="smh" autocomplete="off"></label>
+  <label id="sslab">Sonnet model<input id="sms" autocomplete="off"></label>
+  <label id="solab">Opus model<input id="smo" autocomplete="off"></label></div>
+  <div class="row"><label class="chk row"><input type="checkbox" id="sall" checked> All users</label></div>
+  <div class="ulist" id="susers" role="group" aria-label="Users of this account"></div>
+  <div class="row"><label>Key<input id="sk" type="password" autocomplete="off" placeholder="API key"></label>
+  <button class="b p" id="ssave">Save</button><button class="b hide" id="scancel">Cancel edit</button></div>
+  <div id="srestart" class="hide"><p class="muted" id="srtext"></p><button class="b" id="srbtn">Restart these instances</button></div></section>
+ <section><h2>Legacy per-user accounts (copied into settings.toml)</h2><p class="muted">Keys are never stored or shown here: an API-key account names the environment
  variable (set where the instances run) that holds the key. Users only see the names of the accounts assigned to them.</p>
  <div class="tw"><table><thead><tr><th>Name</th><th>Kind</th><th>Key variable / config folder</th><th></th></tr></thead><tbody id="at"></tbody></table></div></section>
- <section><h2>Server accounts (server.toml)</h2><p class="muted">Read-only: these shared accounts are edited in server.toml
- on the server, not here. Spend is per user, in USD.</p>
- <div class="tw"><table><thead><tr><th>Name</th><th>Kind</th><th>Strength</th><th>Users</th><th>Limit / day</th><th>Key</th><th>Status</th><th>Spend per user (today / 30 days)</th></tr></thead>
- <tbody id="sat"></tbody></table></div></section>
- <section><h2>Add or change an account</h2><div class="row">
+ <section><h2>Add or change a legacy account</h2><div class="row">
   <label>Name<input id="an"></label>
   <label>Kind<select id="ak"><option value="api_key">API key (env variable)</option><option value="subscription">Login (config folder)</option><option value="custom">Custom provider</option></select></label>
   <label id="aelab">Key variable name<input id="ae" placeholder="ANTHROPIC_API_KEY_TEAM"></label>
@@ -151,7 +177,7 @@ ADMIN_PAGE = """<!doctype html>
 <div class="row"><button class="b" value="no">Cancel</button><button class="b p" id="dok" value="ok">OK</button></div></form></dialog>
 <div id="msg" role="status"></div>
 <script>""" + COMMON_JS + """
-const TABS = [["users", "Users"], ["projects", "Projects"], ["accounts", "Claude accounts"], ["instances", "Instances"], ["storage", "Storage"], ["audit", "Audit log"]];
+const TABS = [["users", "Users"], ["projects", "Projects"], ["accounts", "Accounts"], ["instances", "Instances"], ["storage", "Storage"], ["audit", "Audit log"]];
 let state = { users: [], accounts: [], me: "" };
 function show(t) {
   for (const [k] of TABS) { $("p-" + k).classList.toggle("hide", k !== t); }
@@ -298,16 +324,104 @@ $("zadd").onclick = async () => {
   b.disabled = false;
 };
 
+const usd = (v) => "$" + Number(v || 0).toFixed(2);
+const PROV = { claude: "Claude", deepseek: "DeepSeek", other: "Other" };
+const TEMPLATES = { deepseek: { base_url: "https://api.deepseek.com/anthropic", haiku: "deepseek-chat", sonnet: "deepseek-chat", opus: "deepseek-reasoner" } };
+let editing = null;
+function statusOf(a) {
+  if (!a.has_key) return ["bad", "No key"];
+  if (a.status === "ok") return ["ok", "Ready"];
+  const t = a.until ? new Date(a.until) : null;
+  const hm = t && !isNaN(t) ? String(t.getHours()).padStart(2, "0") + ":" + String(t.getMinutes()).padStart(2, "0") : "";
+  return ["warn", "Resting" + (hm ? " until " + hm : "")];
+}
+function renderCard(a) {
+  const [lvl, words] = statusOf(a), admin = a.source === "admin";
+  const users = (a.users || []).includes("*") ? "everyone" : (a.users || []).join(", ") || "-";
+  const names = new Set([...Object.keys(a.spent_by_user || {}), ...Object.keys(a.tokens_by_user || {}), ...Object.keys(a.totals_by_user || {})]);
+  const rows = [...names].sort().map((u) => {
+    const sp = (a.spent_by_user || {})[u] || {}, tk = (a.tokens_by_user || {})[u] || {}, tt = (a.totals_by_user || {})[u] || {};
+    const lim = (a.user_limits || {})[u] != null ? a.user_limits[u] : a.user_limit_usd;
+    const tm = tk.month || {}, left = lim ? Math.max(0, Math.min(100, Math.round(100 * (1 - (sp.today || 0) / lim)))) : null;
+    const bar = left == null ? el("span", { class: "muted" }, "no limit") :
+      el("span", { class: "rbar", role: "progressbar", "aria-label": "Left today for " + u, "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(left), "aria-valuetext": left + "% of the daily limit left" },
+        el("i", { class: left < 10 ? "bad" : left < 30 ? "warn" : "", style: "width:" + left + "%" }));
+    return el("tr", {}, el("td", {}, u), el("td", { class: "num" }, usd(sp.today)), el("td", { class: "num" }, usd(sp.month)),
+      el("td", { class: "num" }, (tm.input || 0) + " / " + (tm.output || 0)), el("td", { class: "num" }, tt.usd == null ? "-" : usd(tt.usd)), el("td", {}, bar));
+  });
+  const bal = a.balance;
+  const kids = [
+    el("h3", {}, a.name, el("span", { class: "badge", "aria-label": "Provider " + (PROV[a.provider] || a.provider || a.kind) }, PROV[a.provider] || a.provider || a.kind)),
+    el("div", { class: "meta" }, el("span", { "aria-label": "Status: " + words }, el("span", { class: "dot " + lvl, role: "img", "aria-label": "Status: " + words }), words),
+      el("span", { class: "badge " + (admin ? "adm" : "ro"), "aria-label": "Source" }, admin ? "managed here" : "server.toml: read-only"),
+      a.strength ? el("span", { class: "muted" }, a.strength) : ""),
+    el("div", { class: "meta" }, "Users: " + users),
+    el("div", { class: "meta" }, "Limit per user per day: " + (a.user_limit_usd == null ? "none" : usd(a.user_limit_usd))),
+  ];
+  if (bal) kids.push(el("div", { class: "meta" }, "Balance: " + (bal.total == null ? "-" : Number(bal.total).toFixed(2)) + " " + (bal.currency || ""),
+    bal.fetched_at ? el("span", { class: "muted" }, " (" + String(bal.fetched_at).replace("T", " ").slice(0, 16) + ")") : "",
+    bal.error ? el("span", { class: "chip warn" }, "balance unavailable: " + bal.error) : ""));
+  if (rows.length) kids.push(el("div", { class: "tw" }, el("table", {}, el("thead", {}, el("tr", {}, el("th", {}, "User"), el("th", { class: "num" }, "Today"), el("th", { class: "num" }, "Month"),
+    el("th", { class: "num" }, "Tokens in/out (month)"), el("th", { class: "num" }, "Total"), el("th", {}, "Left today"))), el("tbody", {}, rows))));
+  else kids.push(el("p", { class: "muted" }, "No usage yet."));
+  if (admin) kids.push(el("div", { class: "act" }, el("button", { class: "b", onclick: () => editShared(a) }, "Edit"), el("button", { class: "b d", onclick: () => delShared(a) }, "Delete")));
+  return el("article", { class: "card", "aria-label": "Shared account " + a.name }, kids);
+}
 async function loadServerAccounts() {
-  const r = await act(() => api("GET", "/admin/api/shared-accounts")); if (!r) return; const tb = $("sat"); tb.replaceChildren();
-  if (!r.accounts.length) tb.append(el("tr", {}, el("td", { class: "muted", colspan: 8 }, "No server accounts in server.toml.")));
-  const usd = (v) => "$" + Number(v || 0).toFixed(2);
-  for (const a of r.accounts) tb.append(el("tr", {}, el("td", {}, a.name), el("td", {}, a.kind), el("td", {}, a.strength || "-"),
-    el("td", { class: "wrap" }, a.users.join(", ") || "-"),
-    el("td", { class: "wrap" }, (a.user_limit_usd == null ? "-" : usd(a.user_limit_usd)) + Object.entries(a.user_limits || {}).map(([u, v]) => ", " + u + "=" + usd(v)).join("")),
-    el("td", {}, el("span", { class: "chip " + (a.has_key ? "ok" : "bad") }, a.has_key ? "set" : "missing")),
-    el("td", {}, el("span", { class: "chip " + (a.status === "ok" ? "ok" : "warn") }, a.status)),
-    el("td", { class: "wrap" }, Object.entries(a.spent_by_user || {}).map(([u, s]) => u + ": " + usd(s.today) + " / " + usd(s.month)).join("; ") || "-")));
+  const r = await act(() => api("GET", "/admin/api/shared-accounts")); if (!r) return; const box = $("scards");
+  box.replaceChildren(...(r.accounts.length ? r.accounts.map(renderCard) : [el("p", { class: "muted" }, "No shared accounts yet.")]));
+  if (!state.users.length) await act(loadState);
+  fillUsers([]);
+}
+function fillUsers(sel) {
+  $("susers").replaceChildren(...state.users.map((u) => { const c = el("input", { type: "checkbox", value: u.username }); c.checked = sel.includes(u.username);
+    return el("label", { class: "chk row" }, c, " " + u.username); }));
+  $("susers").classList.toggle("hide", $("sall").checked);
+}
+function provChanged() {
+  const p = $("sp").value, t = TEMPLATES[p];
+  $("sburl").classList.toggle("hide", p === "claude");
+  if (t) { $("su").value = t.base_url; $("smh").value = t.haiku; $("sms").value = t.sonnet; $("smo").value = t.opus; }
+  else if (p === "claude") $("su").value = $("smh").value = $("sms").value = $("smo").value = "";
+}
+$("sp").onchange = provChanged;
+$("sall").onchange = () => $("susers").classList.toggle("hide", $("sall").checked);
+function resetShared() {
+  editing = null; $("sn").disabled = false; $("sn").value = $("sl").value = $("sk").value = ""; $("sp").value = "claude"; $("ss").value = "standard"; $("sall").checked = true;
+  $("sk").placeholder = "API key"; $("scancel").classList.add("hide"); $("sftitle").textContent = "Add or change a shared account"; provChanged(); fillUsers([]);
+}
+function editShared(a) {
+  resetShared(); editing = a.name; $("sn").value = a.name; $("sn").disabled = true; $("sp").value = a.provider || "other"; provChanged();
+  $("su").value = a.base_url || ""; $("smh").value = (a.models || {}).haiku || ""; $("sms").value = (a.models || {}).sonnet || ""; $("smo").value = (a.models || {}).opus || "";
+  $("ss").value = a.strength || ""; $("sl").value = a.user_limit_usd == null ? "" : String(a.user_limit_usd);
+  const all = (a.users || []).includes("*"); $("sall").checked = all; fillUsers(all ? [] : a.users || []);
+  $("sk").value = ""; $("sk").placeholder = "saved on the server — leave empty to keep";
+  $("scancel").classList.remove("hide"); $("sftitle").textContent = "Change " + a.name; $("sform").scrollIntoView();
+}
+$("scancel").onclick = resetShared;
+let restartUsers = [];
+function showRestart(r) {
+  restartUsers = r.restart_needed || [];
+  $("srestart").classList.toggle("hide", !restartUsers.length);
+  $("srtext").textContent = restartUsers.length ? "Running instances of " + restartUsers.join(", ") + " must restart to pick up this change (a key reaches an instance only when it starts)." : "";
+}
+$("srbtn").onclick = () => act(async () => {
+  for (const u of restartUsers) await api("POST", "/admin/api/instances/" + encodeURIComponent(u) + "/restart", {});
+  restartUsers = []; showRestart({});
+}, "Restarted");
+$("ssave").onclick = () => act(async () => {
+  const name = editing || $("sn").value.trim(), all = $("sall").checked;
+  const users = all ? "*" : [...$("susers").querySelectorAll("input:checked")].map((c) => c.value).join(",");
+  const r = await api("POST", "/admin/api/shared-accounts", { name, provider: $("sp").value, strength: $("ss").value, base_url: $("sp").value === "claude" ? "" : $("su").value,
+    model_haiku: $("smh").value, model_sonnet: $("sms").value, model_opus: $("smo").value, users, user_limit_usd: $("sl").value, key: $("sk").value });
+  resetShared(); showRestart(r); loadServerAccounts();
+}, "Account saved");
+async function delShared(a) {
+  const t = el("input", { placeholder: a.name, autocomplete: "off" });
+  if (await ask("Delete shared account", [el("p", {}, "Delete ", el("b", {}, a.name), "? Its stored key is removed. Type the name to confirm."), t], "Delete", true)) {
+    if (t.value !== a.name) return say("The name did not match", true);
+    act(async () => { const r = await api("POST", "/admin/api/shared-accounts/" + encodeURIComponent(a.name) + "/delete", { confirm: t.value }); showRestart(r); loadServerAccounts(); }, "Account deleted");
+  }
 }
 async function loadAccounts() {
   loadServerAccounts();
