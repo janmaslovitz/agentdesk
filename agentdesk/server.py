@@ -27,7 +27,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import attachments, chat_agents, core, dag, hygiene, projedit, reliability, service
+from . import acct_admin, attachments, chat_agents, core, dag, hygiene, projedit, reliability, service
 
 _SDK_NAMES = ('AgentDefinition', 'AssistantMessage', 'ClaudeSDKClient', 'HookMatcher', 'PermissionResultAllow', 'PermissionResultDeny', 'RateLimitEvent', 'ResultMessage', 'SystemMessage', 'TaskNotificationMessage', 'TaskStartedMessage', 'TextBlock', 'ToolResultBlock', 'ToolUseBlock', 'UserMessage', 'create_sdk_mcp_server')
 
@@ -2002,6 +2002,11 @@ def reading_view(name: str) -> dict | None:
 
 def account_rows() -> list[dict]:
     rows = []
+    managed = acct_admin.managed_names()
+    role_keys = {}
+    for r in core.role_rows():
+        if r["account"]:
+            role_keys.setdefault(r["account"], []).append(r["key"])
     for a in core.settings().get("accounts", []):
         cfg_dir = Path(a["config_dir"]).expanduser() if a.get("config_dir") else Path.home() / ".claude"
         if a.get("kind") == "api_key":
@@ -2015,6 +2020,7 @@ def account_rows() -> list[dict]:
             ready = st["connected"] if st["connected"] is not None else ((cfg_dir / ".credentials.json").exists() or sys.platform == "darwin")
             where = str(cfg_dir)
         rows.append({"name": a.get("name"), "kind": a.get("kind", "subscription"), "where": where, "ready": ready,
+                     "managed": a.get("name") in managed, "roles": role_keys.get(a.get("name"), []),
                      "email": st["email"] if core.usage_capable(a) else "",
                      "usage": core.account_usage(a.get("name", "default")).get("rate_limits", {}),
                      "reading": reading_view(a.get("name", "default")), "max_age_min": core.usage_max_age_min(),
@@ -2030,21 +2036,12 @@ def add_account(name: str, kind: str, value: str, base_url: str = "", models: di
         return "account names use letters, digits, - and _"
     if any(a.get("name") == name for a in core.settings().get("accounts", [])):
         return "an account with that name exists"
+    err = acct_admin.check_fields(kind if kind in ("custom", "api_key") else "subscription", value, base_url, models, key_file)
+    if err:
+        return err
     if kind == "custom":
         base_url, key_file = str(base_url or "").strip(), str(key_file or "").strip()
-        if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", value):
-            return "give the NAME of an environment variable holding the key (e.g. DEEPSEEK_API_KEY), not the key itself"
-        if not (base_url.startswith("https://") or base_url.startswith(("http://localhost", "http://127.0.0.1"))) or re.search(r"[\x00-\x20\x7f\"\\]", base_url):
-            return "the base URL must start with https:// (or http://localhost / http://127.0.0.1)"
-        if models is None or models == "":
-            models = {}
-        if not isinstance(models, dict):
-            return "models must be a table of haiku/sonnet/opus ids"
-        if set(models) - {"haiku", "sonnet", "opus"}:
-            return "models may only set haiku, sonnet and opus"
-        for v in models.values():
-            if not isinstance(v, str) or not re.fullmatch(r"[A-Za-z0-9._:/-]{1,80}", v):
-                return "model ids use letters, digits and . _ : / - (up to 80 characters)"
+        models = models if isinstance(models, dict) else {}
         models = dict(models) or dict(DEFAULT_CUSTOM_MODELS)
         if key_file and (not os.path.isabs(key_file) or re.search(r"[\x00-\x1f\x7f]", key_file)):
             return "the key file must be an absolute path"
@@ -2052,8 +2049,6 @@ def add_account(name: str, kind: str, value: str, base_url: str = "", models: di
         block = (f'\n[[accounts]]\nname = "{name}"\nkind = "custom"\nbase_url = {core.toml_str(base_url)}\nkey_env = "{value}"\n'
                  + (f'key_file = {core.toml_str(key_file)}\n' if key_file else "") + f"models = {{ {mt} }}\n")
     elif kind == "api_key":
-        if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", value):
-            return "give the name of an environment variable holding the key, e.g. ANTHROPIC_API_KEY_WORK"
         block = f'\n[[accounts]]\nname = "{name}"\nkind = "api_key"\nkey_env = "{value}"\n'
     else:
         folder = value or str(core.DATA / "logins" / name)
@@ -3221,6 +3216,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.json({"folder": name, "path": str(core.preview_import_dir(name))})
         if parts == ["api", "overview"]:
             return self.json({**overview(), "desktop": desktop()})  # desktop: folder pickers work
+        if parts == ["api", "roles"]:
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).items()}
+            try:
+                p = core.project(q["p"]) if q.get("p") else None
+            except KeyError:
+                p = None
+            managed = acct_admin.managed_names()
+            return self.json({"ok": True, "roles": core.role_rows(p),
+                              "accounts": [{"name": a.get("name"), "kind": a.get("kind") or "subscription", "managed": a.get("name") in managed}
+                                           for a in core.settings().get("accounts", [])]})
+        if len(parts) == 3 and parts[:2] == ["api", "accounts"]:
+            view = acct_admin.public_view(urllib.parse.unquote(parts[2]))
+            return self.json({"ok": True, "account": view}) if view else self.json({"error": "no such account"}, 404)
         if parts == ["api", "gh-accounts"]:  # the gh logins a new project can create its GitHub repository as
             acc = core.gh_accounts("refresh=1" in (urllib.parse.urlparse(self.path).query or ""))
             return self.json({**acc, "accounts": [a for a in acc["accounts"] if a["ok"] and a["host"] == "github.com"]})
@@ -3347,6 +3355,18 @@ class Handler(BaseHTTPRequestHandler):
                 err = add_account(str(d.get("name", "")).strip(), str(d.get("kind", "subscription")), str(d.get("value", "")).strip(),
                                   d.get("base_url") or "", d.get("models"), d.get("key_file") or "")
                 return self.json({"error": err} if err else {"ok": True})
+            if parts == ["api", "roles"]:
+                accts = d.get("accounts")
+                err = core.set_role_accounts(accts) if isinstance(accts, dict) else "accounts must be a table of role: account"
+                return self.json({"ok": False, "error": err} if err else {"ok": True, "roles": core.role_rows()})
+            if len(parts) == 4 and parts[:2] == ["api", "accounts"] and parts[3] in ("edit", "delete", "test"):
+                name = urllib.parse.unquote(parts[2])
+                if parts[3] == "edit":
+                    err = acct_admin.update_account(name, {k: d[k] for k in ("base_url", "key_env", "key_file", "models", "config_dir") if k in d})
+                    return self.json({"error": err} if err else {"ok": True})
+                if parts[3] == "delete":
+                    return self.json(acct_admin.delete_account(name, d.get("confirm") is True))
+                return self.json(acct_admin.check_connection(name))
             if len(parts) == 4 and parts[:2] == ["api", "accounts"] and parts[3] == "usage":
                 if not any(a.get("name") == parts[2] for a in core.settings().get("accounts", [])):
                     return self.json({"error": "no such account"}, 404)
