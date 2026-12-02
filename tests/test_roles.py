@@ -114,3 +114,96 @@ def test_set_role_accounts_edits_text(home):
     assert "before moving up a tier" in std
     assert "# AgentDesk settings." in text and "# Runs: up to max_parallel" in text
     assert text.count("# account") == before.count("# account") - 3  # standard, memory and router comment lines replaced
+
+
+def test_set_role_accounts_appends_memory_table_and_clears(home):
+    text = home.read_text(encoding="utf-8").replace("[memory]\n", "[memory_gone]\n")
+    home.write_text(text, encoding="utf-8")
+    assert "memory" not in tomllib.loads(text)
+    assert core.set_role_accounts({"memory": "ds"}) is None
+    assert tomllib.loads(home.read_text(encoding="utf-8"))["memory"]["account"] == "ds"
+    assert core.role_account_name("memory") == "ds"
+    assert core.set_role_accounts({"memory": "", "hard": "ds"}) is None
+    d = tomllib.loads(home.read_text(encoding="utf-8"))
+    assert d["memory"]["account"] == "" and d["tiers"]["hard"]["account"] == "ds"
+    assert core.role_account_name("memory") == ""
+
+
+def test_set_role_accounts_rejects_without_writing(home):
+    before = home.read_text(encoding="utf-8")
+    assert core.set_role_accounts({"standard": "ds", "nobody": "ds"})
+    assert core.set_role_accounts({"standard": "ds", "hard": "missing"})
+    assert home.read_text(encoding="utf-8") == before
+    with pytest.raises(ValueError):
+        core.role_account_name("nobody")
+
+
+def test_sync_accounts_keeps_role_assignments(home):
+    assert core.set_role_accounts({"standard": "ds", "coworker": "ds", "memory": "ds"}) is None
+    user = home.parent
+    admin.sync_accounts(user, ["gw"], [{"name": "gw", "kind": "subscription", "config_dir": "/x"}])
+    d = tomllib.loads(home.read_text(encoding="utf-8"))
+    assert admin.BEGIN in home.read_text(encoding="utf-8")
+    assert d["tiers"]["standard"]["account"] == "ds" and d["chat"]["coworker"]["account"] == "ds"
+    assert d["memory"]["account"] == "ds"
+    assert "gw" in [a["name"] for a in d["accounts"]]
+    admin.sync_accounts(user, [], [])  # block removed again, assignments stay
+    d = tomllib.loads(home.read_text(encoding="utf-8"))
+    assert admin.BEGIN not in home.read_text(encoding="utf-8") and d["tiers"]["standard"]["account"] == "ds"
+
+
+@pytest.fixture
+def with_ds(monkeypatch):
+    cfg = copy.deepcopy(core.settings())
+    cfg["accounts"] = [*cfg["accounts"], DS]
+    monkeypatch.setattr(core, "settings", lambda: cfg)
+    monkeypatch.setenv("TEST_DS_KEY_058", "sekret")
+    return cfg
+
+
+def test_effort_ladder_unchanged_with_tier_accounts(with_ds):
+    before = core.effort_ladder("mechanical")
+    for t in with_ds["tiers"].values():
+        t["account"] = "ds"
+    assert core.effort_ladder("mechanical") == before
+
+
+def test_work_on_hard_uses_the_hard_account(project, with_ds, monkeypatch):
+    with_ds["tiers"]["hard"]["account"] = "ds"
+    (project.repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=project.repo, check=True)
+    subprocess.run([*GIT, "commit", "-q", "-m", "init"], cwd=project.repo, check=True)
+    seen = []
+
+    class Worker:
+        def __init__(self, options):
+            seen.append(options)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def query(self, text):
+            pass
+
+        async def receive_response(self):
+            yield AssistantMessage(content=[TextBlock(text="done")], model="opus")
+            yield ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=False, num_turns=1,
+                                session_id="s", total_cost_usd=0.1, usage={})
+
+    monkeypatch.setattr(core, "ClaudeSDKClient", Worker)
+    monkeypatch.setattr(core, "run_gates", lambda *a, **k: (True, ""))
+    monkeypatch.setattr(core, "changed_crates", lambda *a: [])
+    core.add_task(project, "1", "Add feature", "Do the thing.")
+    task = next(t for t in core.load_tasks(project) if t.id == "1")
+    store = core.Store(project)
+    st = store.load()
+    st["tasks"]["1"] = {"title": task.title}
+    meter = core.Meter(project, store, st)
+    wt = core.ensure_worktree(project, store, task, st)
+    ok, _ = asyncio.run(core.work(project, store, task, wt, "hard", "brief", meter))
+    assert ok
+    assert seen[0].env["ANTHROPIC_BASE_URL"] == DS["base_url"] and seen[0].model == "ds-reasoner"
+    assert meter.state["tasks"]["1"]["runs"][-1]["account"] == "ds"
