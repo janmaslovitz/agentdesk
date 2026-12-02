@@ -239,6 +239,7 @@ effort = "medium"
 max_effort = "high"       # before moving up a tier, a task that keeps failing gets one more round at this effort
 max_turns = 80
 budget_usd = 4.0
+# account = ""   # empty: the project's account
 next = "hard"
 
 [tiers.hard]
@@ -247,6 +248,12 @@ effort = "high"
 max_effort = "xhigh"
 max_turns = 120
 budget_usd = 12.0
+# account = ""   # empty: the project's account
+
+# Memory and service calls (summaries, notes) use the chat mode's model; they may run on their own account:
+# set `account = ""` (empty: the project's account) or the name of an [[accounts]] entry.
+[memory]
+# account = ""   # empty: the project's account
 
 [chat.assistant]
 model = "haiku"
@@ -267,6 +274,7 @@ checkup_interval_min = 0
 model = "sonnet"
 effort = "medium"
 budget_usd = 5.0
+# account = ""   # empty: the project's account
 
 # Auto-runner: the dashboard starts the next ready task of every project by itself (no model calls),
 # recovers runs that died, retries a crashed task retry_crashed times, and flags the rest.
@@ -602,6 +610,68 @@ def role_account(p: "Project", name: str | None, log=None) -> dict:
     if log:
         log(f"settings: unknown account {name!r} for a tier or role; using the project's account")
     return p.account
+
+
+ROLES: tuple[dict, ...] = (
+    {"key": "router", "label": "Router", "table": "router"},
+    {"key": "mechanical", "label": "Mechanical tier", "table": "tiers.mechanical"},
+    {"key": "standard", "label": "Standard tier", "table": "tiers.standard"},
+    {"key": "hard", "label": "Hard tier", "table": "tiers.hard"},
+    {"key": "reviewer", "label": "Reviewer", "table": "review"},
+    {"key": "architect", "label": "Architect", "table": "architect"},
+    {"key": "memory", "label": "Memory and service calls", "table": "memory"},
+    {"key": "coworker", "label": "Coworker", "table": "chat.coworker"},
+)
+
+
+def _role(role: str) -> dict:
+    r = next((r for r in ROLES if r["key"] == role), None)
+    if r is None:
+        raise ValueError(f"unknown role {role!r}")
+    return r
+
+
+def _table(cfg: dict, dotted: str) -> dict:
+    for part in dotted.split("."):
+        cfg = cfg.get(part) if isinstance(cfg, dict) else None
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def role_account_name(role: str) -> str:
+    """The `account` set for this role in settings.toml ("" = the project's account). ValueError: unknown role."""
+    r = _role(role)
+    return str(_table(settings(), r["table"]).get("account") or "")
+
+
+def account_for_role(p: "Project", role: str, log=None) -> dict:
+    return role_account(p, role_account_name(role), log)
+
+
+def role_rows(p: "Project | None" = None) -> list[dict]:
+    cfg = settings()
+    names = {a.get("name") for a in cfg.get("accounts", [])}
+    rows = []
+    for r in ROLES:
+        key, tbl = r["key"], _table(cfg, r["table"])
+        name = str(tbl.get("account") or "")
+        known = not name or name in names
+        if key == "coworker":
+            model = chat_settings("coworker")["model"]
+        elif key == "memory":
+            model = chat_settings(chat_mode(p) if p is not None else "assistant")["model"]
+        else:
+            model = tbl.get("model")
+        if name and known:
+            acct = next(a for a in cfg.get("accounts", []) if a.get("name") == name)
+        else:
+            acct = p.account if p is not None else None
+        rows.append({
+            **r, "account": name, "known": known,
+            "effective_account": acct.get("name") if acct is not None else None,
+            "model": model,
+            "resolved_model": resolve_model(acct, model) if acct is not None else model,
+        })
+    return rows
 
 
 def is_custom(acct: dict) -> bool:
@@ -2755,6 +2825,42 @@ def _set_toml_key(text: str, table: str, key: str, value: str) -> str:
     else:
         lines[at] = f"{key} = {value}"
     return NL.join(lines) + NL
+
+
+def set_role_accounts(changes: dict[str, str]) -> str | None:
+    """Assign accounts to roles in settings.toml ({role key: account name, "" = the project's account}).
+    Returns an error text (and writes nothing) or None."""
+    cfg = settings()
+    names = {a.get("name") for a in cfg.get("accounts", [])}
+    for role, name in changes.items():
+        if not any(r["key"] == role for r in ROLES):
+            return f"unknown role {role!r}"
+        if not isinstance(name, str) or (name and name not in names):
+            return f"unknown account {name!r} for role {role!r}"
+    path = DATA / "settings.toml"
+    text = path.read_text(encoding="utf-8")
+    for role, name in changes.items():
+        table = _role(role)["table"]
+        line = f"account = {toml_str(name)}"
+        lines = text.splitlines()
+        head = next((n for n, ln in enumerate(lines) if ln.strip() == f"[{table}]"), None)
+        at = None
+        if head is not None:
+            end = next((n for n in range(head + 1, len(lines)) if lines[n].lstrip().startswith("[")), len(lines))
+            at = next((n for n in range(head + 1, end) if re.match(r"\s*#\s*account\s*=", lines[n])), None)
+            if at is not None and any(re.match(r"\s*account\s*=", lines[n]) for n in range(head + 1, end)):
+                at = None
+        if at is not None:
+            lines[at] = line
+            text = NL.join(lines) + NL
+        else:
+            text = _set_toml_key(text, table, "account", toml_str(name))
+    try:
+        tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        return f"settings.toml would not be valid: {e}"
+    write_atomic(path, text)
+    return None
 
 
 def set_autorunner(p: Project | None, enabled: bool) -> None:
