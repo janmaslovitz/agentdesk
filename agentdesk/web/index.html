@@ -41,6 +41,18 @@ button.danger { color: var(--bad); } button:disabled { opacity: .45; cursor: def
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
 .card .k { color: var(--muted); font-size: 12px; } .card .v { font-size: 20px; font-weight: 600; } .card .s { color: var(--muted); font-size: 12px; }
+.arcard { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin: 8px 0; background: var(--panel); color: var(--text); }
+.arhead { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.arbadge { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: var(--chip); color: var(--muted); border: 1px solid var(--line); }
+.arbadge.claude { color: var(--accent); } .arbadge.deepseek { color: var(--ok); }
+.arstat { margin-bottom: 4px; } .ardot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--muted); vertical-align: middle; }
+.ardot.ok { background: var(--ok); } .ardot.bad { background: var(--bad); }
+.arrow { display: flex; justify-content: space-between; gap: 12px; } .arest { font-size: 11px; color: var(--warn); }
+.arbar { height: 6px; background: var(--chip); border-radius: 4px; margin: 3px 0 6px; overflow: hidden; } .arbar > i { display: block; height: 100%; background: var(--ok); }
+.arnote { font-size: 12px; color: var(--muted); font-style: italic; }
+@media (prefers-color-scheme: dark) {
+  .arcard { background: var(--panel); border-color: var(--line); } .arbar { background: var(--chip); } .arbadge { background: var(--chip); }
+}
 .bar { height: 6px; background: var(--chip); border-radius: 4px; margin-top: 8px; overflow: hidden; } .bar > i { display: block; height: 100%; background: var(--ok); }
 .grid { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(300px, 1fr); gap: 14px; }
 @media (max-width: 1100px) { .grid { grid-template-columns: 1fr; } }
@@ -365,6 +377,7 @@ button.sm, .menu > summary { padding: 2px 8px; font-size: 12px; }
   <h4>Accounts</h4>
   <div id="arAccounts"></div>
   <div id="arEdit" style="display:none"></div>
+  <div id="arManage">
   <h4>Roles</h4>
   <div class="muted">Which account each role runs on. Empty = the project's account. Saved to settings.toml. Keys are never stored: accounts only name the environment variable that holds one.</div>
   <div id="arRoles"></div>
@@ -373,6 +386,8 @@ button.sm, .menu > summary { padding: 2px 8px; font-size: 12px; }
   <div id="arPolicyHint" class="muted"></div>
   <h4>Last routing decisions</h4>
   <div id="arDecisions"></div>
+  </div>
+  <p id="arAuto" class="muted" style="display:none">Work is distributed between accounts automatically.</p>
   <p id="arMsg" class="muted"></p>
   <div class="row"><button onclick="closeDlg('dAccounts')">Close</button><button class="primary" id="arSave" onclick="arSaveRoles()">Save roles</button></div>
 </dialog>
@@ -409,7 +424,7 @@ const money = n => "$" + ((n||0) < 1 ? (n||0).toFixed(3) : (n||0).toFixed(2));
 const sumTok = t => (t?.input||0)+(t?.output||0)+(t?.cache_read||0)+(t?.cache_write||0);
 let ov = null, cur = localStorage.getItem("agentdesk.project"), st = null, selTask = null, chatFor = null;
 
-let arRows = [], arOpts = [], arDel = null, arPol = "fixed", arHealth = {};
+let arRows = [], arOpts = [], arDel = null, arPol = "fixed", arHealth = {}, arCanManage = true;
 const AR_POLICY_HELP = {"fixed": "Every role runs on its configured account; nothing is replaced.",
   "cheapest-capable": "Pick the cheapest available account that is strong enough for the task.",
   "prefer-claude": "Prefer Claude accounts; use others when they are unavailable.",
@@ -447,7 +462,59 @@ async function arOpen(name) {
   $("arMsg").textContent = ""; $("arEdit").style.display = "none"; $("arEdit").innerHTML = "";
   if (!$("dAccounts").open) $("dAccounts").showModal();
   await arLoad();
-  if (name) arEditOpen(name);
+  if (name && arCanManage) arEditOpen(name);
+}
+const AR_PROV = {claude: "Claude", deepseek: "DeepSeek", other: "Other"};
+const AR_PROV_SVG = {
+  claude: `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 1v14M1 8h14M3 3l10 10M13 3L3 13" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`,
+  deepseek: `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M2 9c2-5 8-6 12-3-2 0-3 1-3 2 0 2-2 3-4 3-2 0-3 1-5-2z" fill="currentColor"/></svg>`,
+  other: `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>`};
+function arTokText(t) { t = t || {}; return `${Number(t.input || 0).toLocaleString()} in / ${Number(t.output || 0).toLocaleString()} out tokens`; }
+function arUsdText(v) { return `$${Number(v || 0).toFixed(2)}`; }
+function arBar(label, frac) {
+  const pct = Math.round(Math.min(1, Math.max(0, Number(frac) || 0)) * 100);
+  return `<div class="arbar" role="progressbar" aria-label="${esc(label)}" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><i style="width:${pct}%"></i></div>`;
+}
+function arCard(a) {
+  const c = a.card || {}, n = esc(a.name), sp = c.spent || {};
+  const pv = AR_PROV[c.provider] ? c.provider : "other", pn = AR_PROV[pv];
+  const h = a.health || {}, tone = h.available === false ? "bad" : "ok";
+  const tok = !!c.counts_tokens;
+  const val = (t, usd) => tok ? esc(arTokText(t)) : `${esc(arUsdText(usd))} <span class="arest">USD (estimate)</span>`;
+  const row = (k, v) => `<div class="arrow"><span class="muted">${k}</span><span>${v}</span></div>`;
+  let lim = "";
+  if (c.limit && c.limit.user_limit_usd != null) {
+    const L = Number(c.limit.user_limit_usd), left = Number(c.limit.left_usd || 0);
+    lim = `<div class="arrow"><span class="muted">Daily limit left</span><span>${esc(arUsdText(left))} of ${esc(arUsdText(L))}</span></div>`
+      + arBar(`${a.name}: daily limit remaining`, L > 0 ? left / L : 0);
+  }
+  let bal = "";
+  if (c.balance) {
+    const b = c.balance;
+    if (b.error) bal = `<div class="arnote">Balance unavailable right now.</div>`;
+    else {
+      const mins = b.fetched_at ? Math.max(0, Math.round((Date.now() - Date.parse(b.fetched_at)) / 60000)) : null;
+      bal = row("Balance", `${esc(b.currency || "")} ${esc(b.total != null ? Number(b.total).toFixed(2) : "?")}${mins != null && !isNaN(mins) ? ` <span class="muted">updated ${esc(mins)} min ago</span>` : ""}`);
+    }
+  }
+  let plan = "";
+  if (c.plan && c.plan.utilization != null) {
+    const u = Number(c.plan.utilization);
+    plan = row("Plan usage", `${esc(Math.round(u * 100))}%`) + arBar(`${a.name}: plan usage`, u);
+  }
+  return `<div class="arcard" role="group" aria-label="Account ${n}">
+    <div class="arhead"><b>${n}</b> <span class="arbadge ${esc(pv)}" aria-label="Provider: ${esc(pn)}">${AR_PROV_SVG[pv]} ${esc(pn)}</span></div>
+    <div class="arstat"><span class="ardot ${tone}" role="img" aria-label="Status: ${esc(c.status_text || "")}"></span> ${esc(c.status_text || "")}</div>
+    ${row("Spent today", val(sp.tokens_today, sp.today_usd))}${row("Total", val(sp.tokens_total, sp.total_usd))}${lim}${bal}${plan}</div>`;
+}
+function arCards() {
+  return (arOpts || []).map(arCard).join("") || `<div class="muted">No accounts.</div>`;
+}
+function arApplyMode() {
+  $("arManage").style.display = arCanManage ? "" : "none";
+  $("arAuto").style.display = arCanManage ? "none" : "";
+  $("arSave").style.display = arCanManage ? "" : "none";
+  if (!arCanManage) { $("arEdit").style.display = "none"; $("arEdit").innerHTML = ""; }
 }
 function arSharedRow(a, h, n, roles, av) {
   const sp = h && h.user_limit_usd != null ? ` · <span class="muted">your spend today $${esc(Number(h.user_spent_usd_today || 0).toFixed(2))} of $${esc(Number(h.user_limit_usd).toFixed(2))}</span>` : "";
@@ -455,6 +522,7 @@ function arSharedRow(a, h, n, roles, av) {
   return `<div class="acct"><span class="dot${h ? (h.available ? " on" : "") : (a.ready ? " on" : "")}"></span><b>${n}</b> <span class="muted">server account</span>${st} · ${av ? esc(av) : (a.ready ? "ready" : "not ready")}${sp} · roles: ${roles || "none"}</div>`;
 }
 function arList() {
+  if (!arCanManage) { $("arAccounts").innerHTML = arCards(); return; }
   $("arAccounts").innerHTML = (ov?.accounts || []).map(a => {
     const n = esc(a.name), roles = (a.roles || []).map(esc).join(", ");
     const h = arHealth[a.name], av = arAvail(h);
@@ -466,15 +534,17 @@ function arList() {
   }).join("") || `<div class="muted">No accounts.</div>`;
 }
 async function arLoad() {
-  ov = await api("/api/overview"); arList();
+  ov = await api("/api/overview");
   const r = await api("/api/roles?p=" + encodeURIComponent(cur || ""));
-  if (!r.ok) { $("arMsg").textContent = r.error || "could not load roles"; return; }
+  if (!r.ok) { arList(); $("arMsg").textContent = r.error || "could not load roles"; return; }
+  arCanManage = r.can_manage !== false; arApplyMode();
   arRows = r.roles; arOpts = r.accounts || []; arPol = r.policy || "fixed";
   arHealth = Object.fromEntries(arOpts.map(a => [a.name, a.health]));
   const sel = $("arPolicy");
   sel.innerHTML = (r.policies || []).map(x => `<option value="${esc(x)}"${x === arPol ? " selected" : ""}>${esc(x)}</option>`).join("");
   sel.dataset.init = arPol; arPolicyHint();
-  arList(); arRender(); arDecisionsRender(r.decisions);
+  arList();
+  if (arCanManage) { arRender(); arDecisionsRender(r.decisions); }
 }
 function arRender() {
   const byKey = Object.fromEntries(arRows.map(r => [r.key, r]));
