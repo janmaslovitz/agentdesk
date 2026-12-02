@@ -611,9 +611,20 @@ def _toml_cached(path: Path) -> dict:
     return data
 
 
+def all_accounts() -> list[dict]:
+    """Personal accounts (settings.toml, in order), then the shared ones whose name isn't personal."""
+    from . import shared_accts
+    personal = settings().get("accounts", [])
+    names = {a.get("name") for a in personal}
+    return list(personal) + [a for a in shared_accts.accounts() if a.get("name") not in names]
+
+
 def account(name: str | None) -> dict:
     accts = settings().get("accounts", [])
-    return next((a for a in accts if a.get("name") == name), accts[0] if accts else {"name": "default", "kind": "subscription"})
+    found = next((a for a in all_accounts() if a.get("name") == name), None)
+    if found is not None:
+        return found
+    return accts[0] if accts else {"name": "default", "kind": "subscription"}
 
 
 def role_account(p: "Project", name: str | None, log=None) -> dict:
@@ -621,7 +632,7 @@ def role_account(p: "Project", name: str | None, log=None) -> dict:
     [router] or [architect]); empty or unknown: the project's own account (an unknown name is logged)."""
     if not name:
         return p.account
-    found = next((a for a in settings().get("accounts", []) if a.get("name") == name), None)
+    found = next((a for a in all_accounts() if a.get("name") == name), None)
     if found is not None:
         return found
     if log:
@@ -666,7 +677,8 @@ def account_for_role(p: "Project", role: str, log=None) -> dict:
 
 def role_rows(p: "Project | None" = None) -> list[dict]:
     cfg = settings()
-    names = {a.get("name") for a in cfg.get("accounts", [])}
+    accts = all_accounts()
+    names = {a.get("name") for a in accts}
     rows = []
     for r in ROLES:
         key, tbl = r["key"], _table(cfg, r["table"])
@@ -679,7 +691,7 @@ def role_rows(p: "Project | None" = None) -> list[dict]:
         else:
             model = tbl.get("model")
         if name and known:
-            acct = next(a for a in cfg.get("accounts", []) if a.get("name") == name)
+            acct = next(a for a in accts if a.get("name") == name)
         else:
             acct = p.account if p is not None else None
         rows.append({
@@ -2849,8 +2861,7 @@ def _set_toml_key(text: str, table: str, key: str, value: str) -> str:
 def set_role_accounts(changes: dict[str, str]) -> str | None:
     """Assign accounts to roles in settings.toml ({role key: account name, "" = the project's account}).
     Returns an error text (and writes nothing) or None."""
-    cfg = settings()
-    names = {a.get("name") for a in cfg.get("accounts", [])}
+    names = {a.get("name") for a in all_accounts()}
     for role, name in changes.items():
         if not any(r["key"] == role for r in ROLES):
             return f"unknown role {role!r}"
@@ -4729,7 +4740,7 @@ class BadExport(ValueError):
 def _secret_values() -> list[str]:
     """Values of local credentials that must never appear in an export (key from the environment, login folders)."""
     vals = []
-    for a in settings().get("accounts", []):
+    for a in all_accounts():
         for v in (os.environ.get(a.get("key_env", "")) if a.get("key_env") else None, a.get("config_dir"), a.get("api_key"), a.get("token")):
             if v and len(str(v)) >= 6:
                 vals.append(str(v))
