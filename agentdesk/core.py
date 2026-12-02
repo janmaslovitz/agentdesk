@@ -3141,8 +3141,11 @@ class Meter:
                 self.state["spent_usd"] = round(self.state.get("spent_usd", 0.0) + c, 4)
                 _acct_health("report_cost", acct, c)
             totals = self.state.setdefault("tokens", {})
-            for k, v in usage_tokens(msg.usage).items():
+            toks = usage_tokens(msg.usage)
+            for k, v in toks.items():
                 totals[k] = totals.get(k, 0) + v
+            if any(v > 0 for v in toks.values()):
+                _acct_health("report_tokens", acct, toks)
             self.store.save(self.state)
 
     def budget(self) -> float:

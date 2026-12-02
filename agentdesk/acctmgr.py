@@ -234,6 +234,9 @@ def health(name: str, now: dt.datetime | None = None) -> dict:
         mine = _user_spent(st).get(today, 0)
         limit = shared_accts.limit_usd(name)
         out.update({"shared": True, "user_spent_usd_today": round(mine, 6), "user_limit_usd": limit})
+        tb = st.get("tokens_by_user")
+        row = tb.get(shared_accts.user() or "unknown") if isinstance(tb, dict) else None
+        out["user_tokens_today"] = _sum_tokens(row, lambda d: d == today)
         if status == "ok" and limit is not None and mine >= limit:
             midnight = dt.datetime.combine(now.date() + dt.timedelta(days=1), dt.time())
             out.update({"available": False, "status": "user_limit", "until": _iso(midnight),
@@ -316,8 +319,108 @@ def report_cost(name: str, usd: float, now: dt.datetime | None = None) -> None:
             mine[day] = round(float(mine.get(day, 0) or 0) + float(usd or 0), 6)
             by[u] = dict(sorted(mine.items())[-31:])
             st["spent_by_user"] = by
+            t = _total_row(st, u, day)
+            t["usd"] = round(float(t.get("usd", 0) or 0) + float(usd or 0), 6)
 
     _update(name, fn)
+
+
+def _total_row(st: dict, user: str, day: str) -> dict:
+    """The running lifetime counter of `user` in a shared state (created on first use)."""
+    tot = st.get("totals_by_user")
+    if not isinstance(tot, dict):
+        tot = st["totals_by_user"] = {}
+    row = tot.get(user)
+    if not isinstance(row, dict):
+        row = tot[user] = {"usd": 0, "input": 0, "output": 0, "since": day}
+    for k in ("usd", "input", "output"):
+        row.setdefault(k, 0)
+    row.setdefault("since", day)
+    return row
+
+
+def _int(v) -> int:
+    try:
+        return max(int(v or 0), 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _bump(days, day: str, inp: int, out: int, keep: int) -> dict:
+    days = days if isinstance(days, dict) else {}
+    row = days.get(day) if isinstance(days.get(day), dict) else {}
+    days[day] = {"input": _int(row.get("input")) + inp, "output": _int(row.get("output")) + out}
+    return dict(sorted(days.items())[-keep:])
+
+
+def report_tokens(name: str, tokens: dict, now: dt.datetime | None = None) -> None:
+    """Book tokens (core.usage_tokens keys) of a call: input counts input + cache_read + cache_write."""
+    tokens = tokens if isinstance(tokens, dict) else {}
+    inp = _int(tokens.get("input")) + _int(tokens.get("cache_read")) + _int(tokens.get("cache_write"))
+    out = _int(tokens.get("output"))
+    day = _now(now).date().isoformat()
+    shared = is_shared(name)
+
+    def fn(st: dict) -> None:
+        st["tokens"] = _bump(st.get("tokens"), day, inp, out, 30)
+        if shared:
+            by = st.get("tokens_by_user") if isinstance(st.get("tokens_by_user"), dict) else {}
+            u = shared_accts.user() or "unknown"
+            by[u] = _bump(by.get(u), day, inp, out, 31)
+            st["tokens_by_user"] = by
+            t = _total_row(st, u, day)
+            t["input"] = _int(t.get("input")) + inp
+            t["output"] = _int(t.get("output")) + out
+
+    _update(name, fn)
+
+
+def _sum_tokens(days, pred) -> dict:
+    i = o = 0
+    for d, row in (days.items() if isinstance(days, dict) else ()):
+        if isinstance(row, dict) and pred(str(d)):
+            i += _int(row.get("input"))
+            o += _int(row.get("output"))
+    return {"input": i, "output": o}
+
+
+def spend_summary(name: str, now: dt.datetime | None = None) -> dict:
+    """Spend and tokens of the current user on `name`: today, last 30 days (month) and total."""
+    now = _now(now)
+    today = now.date().isoformat()
+    first = (now.date() - dt.timedelta(days=29)).isoformat()
+    st = _load(name)
+    if is_shared(name):
+        u = shared_accts.user() or "unknown"
+        usd_days = _user_spent(st)
+        tb = st.get("tokens_by_user")
+        tok_days = tb.get(u) if isinstance(tb, dict) else {}
+        tot = st.get("totals_by_user")
+        tot = tot.get(u) if isinstance(tot, dict) else None
+        tot = tot if isinstance(tot, dict) else {}
+        try:
+            total_usd = float(tot.get("usd") or 0)
+        except (TypeError, ValueError):
+            total_usd = 0.0
+        tokens_total = {"input": _int(tot.get("input")), "output": _int(tot.get("output"))}
+        since = tot.get("since") if isinstance(tot.get("since"), str) else None
+    else:
+        usd_days = {}
+        for k, v in (st.get("spent") if isinstance(st.get("spent"), dict) else {}).items():
+            try:
+                usd_days[k] = float(v or 0)
+            except (TypeError, ValueError):
+                continue
+        tok_days = st.get("tokens")
+        total_usd = sum(usd_days.values())
+        tokens_total = _sum_tokens(tok_days, lambda d: True)
+        since = None
+    return {"today_usd": round(usd_days.get(today, 0), 6),
+            "month_usd": round(sum(v for d, v in usd_days.items() if first <= d <= today), 6),
+            "total_usd": round(total_usd, 6),
+            "tokens_today": _sum_tokens(tok_days, lambda d: d == today),
+            "tokens_month": _sum_tokens(tok_days, lambda d: first <= d <= today),
+            "tokens_total": tokens_total, "since": since}
 
 
 # ----------------------------------------------------------------------------- routing decisions log
