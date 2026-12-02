@@ -209,7 +209,7 @@ def valid_memory(text: str) -> bool:
 async def memory_call(p: core.Project, model: str, prompt: str) -> str:
     """One short call without tools or permission callbacks; its cost is not counted in chat_usage.json."""
     _load_sdk()
-    opts = core.options(p, model=model, max_turns=1, allowed_tools=[], disallowed_tools=list(MEMORY_NO_TOOLS), system_prompt="You write concise Markdown memory notes.",
+    opts = core.options(p, account=core.account_for_role(p, "memory", log_error), model=model, max_turns=1, allowed_tools=[], disallowed_tools=list(MEMORY_NO_TOOLS), system_prompt="You write concise Markdown memory notes.",
                         cwd=str(p.dir), permission_mode="default", setting_sources=[])
     out = ""
     async for msg in core.query(prompt=prompt, options=opts):
@@ -1185,7 +1185,7 @@ class Chat:
             gate_env = {k: str(v) for k, v in self.p.cfg.get("gates", {}).get("env", {}).items()}
             # Everything is allowed through can_use_tool (no guard, no hook); the project checkout is the working directory.
             prompt = self.with_memory(prompt + coworker_role(self.p.dir, False) + extra)
-            return core.options(self.p, scratch=False, model=self.model, effort=cs.get("effort") or None, cwd=str(self.p.repo), system_prompt=prompt + ACK_RULE,
+            return core.options(self.p, account=core.account_for_role(self.p, "coworker", log_error), scratch=False, model=self.model, effort=cs.get("effort") or None, cwd=str(self.p.repo), system_prompt=prompt + ACK_RULE,
                                 max_turns=int(cs["max_turns"]), max_budget_usd=budget, resume=self.session_id,
                                 allowed_tools=allowed, add_dirs=[str(self.p.dir), str(Path(self.p.cfg["repo"]["worktrees"]))],
                                 mcp_servers={MCP: create_sdk_mcp_server(MCP, tools=self.tools(approval=False))},
@@ -1198,7 +1198,7 @@ class Chat:
         gate_env = {k: str(v) for k, v in self.p.cfg.get("gates", {}).get("env", {}).items()}
         # Shell, edit and run tools must not go in allowed_tools (that skips can_use_tool, i.e. the guard).
         # No setting_sources: a project's .claude/settings.json could allow commands past the guard.
-        return core.options(self.p, model=self.model, effort=cs.get("effort") or None, cwd=str(wt), system_prompt=prompt + ACK_RULE,
+        return core.options(self.p, account=core.account_for_role(self.p, "coworker", log_error), model=self.model, effort=cs.get("effort") or None, cwd=str(wt), system_prompt=prompt + ACK_RULE,
                             max_turns=int(cs["max_turns"]), max_budget_usd=budget, resume=self.session_id,
                             allowed_tools=allowed, add_dirs=[str(self.p.dir)],
                             mcp_servers={MCP: create_sdk_mcp_server(MCP, tools=self.tools(approval=False))},
@@ -1247,11 +1247,15 @@ class Chat:
     def _answer(self, text: str, tools=(), cost: float = 0.0, tokens: dict | None = None) -> dict:
         return {"text": text, "tools": list(tools), "cost": cost, "tokens": tokens or {}, "model": self.model}
 
+    def _usage_account(self, mode: str) -> dict:
+        """The account a message is billed to: the coworker's own in coworker mode, else the project's."""
+        return core.account_for_role(self.p, "coworker", log_error) if mode == "coworker" else self.p.account
+
     async def _ask(self, text: str, attachments_meta: list | None = None) -> dict:
         text += attachments.prompt_block(self.p, attachments_meta)
         mode = core.chat_mode(self.p)
         coworker = mode in AUTONOMOUS  # coworker or planner: per-message budget and the usage pause
-        acct = self.p.account.get("name", "default")
+        acct = self._usage_account(mode).get("name", "default")
         gen = self.generation
         if coworker:
             await self._close()  # a fresh process per message, so the budget counts this message only
@@ -1323,7 +1327,7 @@ class Chat:
                 disallowed.append(entry)
         # The process-wide limit is only a backstop (the CLI counts the spend of the whole process); the bursts are
         # checked when they end, the day's total before each new burst.
-        return core.options(self.p, scratch=False, model=self.model, effort=cs.get("effort") or None, cwd=str(self.p.repo),
+        return core.options(self.p, account=core.account_for_role(self.p, "coworker", log_error), scratch=False, model=self.model, effort=cs.get("effort") or None, cwd=str(self.p.repo),
                             system_prompt=self.with_memory(prompt) + ACK_RULE, max_turns=int(cs["max_turns"]),
                             max_budget_usd=daily or None, resume=self.session_id,
                             allowed_tools=allowed, add_dirs=[str(self.p.dir), str(Path(self.p.cfg["repo"]["worktrees"]))],
@@ -1464,7 +1468,7 @@ class Chat:
         """Read every message of the live session until it ends: answers, tool calls, background-task events and
         the turns the CLI starts by itself when a background job finishes."""
         calls = self.live_calls = {}
-        acct = self.p.account.get("name", "default")
+        acct = self._usage_account(core.chat_mode(self.p)).get("name", "default")
         try:
             async for msg in client.receive_messages():
                 if gen != self.generation or self.client is not client:
