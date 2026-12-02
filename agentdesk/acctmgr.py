@@ -1,7 +1,11 @@
 """Account manager: every configured account, its capabilities and its live health. Pure Python, no network calls.
 
 Health state lives in data/accounts/health/<name>.json (a subfolder, so data/accounts/<name>.json keeps meaning
-"usage readings"). Keys are never read into or written to the state. All times are naive local datetimes."""
+"usage readings"). Keys are never read into or written to the state. All times are naive local datetimes.
+
+Shared accounts (shared-accounts.json, see shared_accts) keep their health state in the server state_dir, shared by all
+users: <state_dir>/<name>.json with the personal keys plus spent_by_user {username: {YYYY-MM-DD: usd}} (last 31 days
+per user). Without a usable state_dir they fall back to the per-user file."""
 
 from __future__ import annotations
 
@@ -10,7 +14,7 @@ import json
 import os
 import re
 
-from . import core
+from . import core, shared_accts
 
 STRENGTHS = ("weak", "standard", "strong")
 ALIASES = ("haiku", "sonnet", "opus")
@@ -57,7 +61,16 @@ def _num(key: str, default: float) -> float:
 # ----------------------------------------------------------------------------- accounts and capabilities
 
 def accounts() -> list[dict]:
-    return [a for a in (core.settings().get("accounts") or []) if isinstance(a, dict)]
+    return [a for a in core.all_accounts() if isinstance(a, dict)]
+
+
+def is_shared(name: str) -> bool:
+    return shared_accts.is_shared(name)
+
+
+def _in_server_state(name: str) -> bool:
+    """True when the state of `name` lives in the shared server state_dir."""
+    return is_shared(name) and shared_accts.state_dir() is not None
 
 
 def get(name: str) -> dict | None:
@@ -138,12 +151,33 @@ def _state_path(name: str):
 
 
 def _load(name: str) -> dict:
+    if _in_server_state(name):
+        return shared_accts.read_state(name)
     s = core.read_json(_state_path(name), {})
     return s if isinstance(s, dict) else {}
 
 
 def _save(name: str, state: dict) -> None:
+    if _in_server_state(name):
+        shared_accts.update_state(name, lambda _s: state)
+        return
     core.write_json(_state_path(name), state, indent=2)
+
+
+def _update(name: str, fn) -> None:
+    """Read-modify-write the state of `name`; shared accounts do it under shared_accts' lock. fn(state) mutates it."""
+    if _in_server_state(name):
+        shared_accts.update_state(name, fn)
+        return
+    st = _load(name)
+    fn(st)
+    _save(name, st)
+
+
+def _clean(name: str, text) -> str:
+    """Error text headed for the shared state file (read by other users) is redacted first."""
+    text = str(text or "")
+    return core._redact(text) if _in_server_state(name) else text
 
 
 def _readings(name: str) -> list[tuple[dict, dt.datetime]]:
@@ -180,7 +214,9 @@ def health(name: str, now: dt.datetime | None = None) -> dict:
     st = _load(name)
     acct = get(name)
     errors = [e for e in (st.get("errors") or []) if isinstance(e, dict)][-MAX_ERRORS:]
-    spent = float((st.get("spent") or {}).get(now.date().isoformat(), 0) or 0)
+    today = now.date().isoformat()
+    spent = float((st.get("spent") or {}).get(today, 0) or 0)
+    shared = is_shared(name)
     status, until, reason = "ok", None, ""
     cool = _parse(st.get("cooldown_until"))
     exh, exh_why = _exhausted_until(name, st, now)
@@ -191,9 +227,30 @@ def health(name: str, now: dt.datetime | None = None) -> dict:
     elif cool is not None and cool > now:
         status = "auth_failed" if st.get("cooldown_kind") == "auth" else "cooldown"
         until, reason = cool, st.get("cooldown_reason") or status
-    return {"name": name, "available": status == "ok", "status": status, "until": _iso(until) if until else None,
-            "reason": reason, "last_error": errors[-1].get("detail") if errors else None,
-            "errors": errors, "spent_usd_today": round(spent, 6)}
+    out = {"name": name, "available": status == "ok", "status": status, "until": _iso(until) if until else None,
+           "reason": reason, "last_error": errors[-1].get("detail") if errors else None,
+           "errors": errors, "spent_usd_today": round(spent, 6)}
+    if shared:
+        mine = _user_spent(st).get(today, 0)
+        limit = shared_accts.limit_usd(name)
+        out.update({"shared": True, "user_spent_usd_today": round(mine, 6), "user_limit_usd": limit})
+        if status == "ok" and limit is not None and mine >= limit:
+            midnight = dt.datetime.combine(now.date() + dt.timedelta(days=1), dt.time())
+            out.update({"available": False, "status": "user_limit", "until": _iso(midnight),
+                        "reason": "your daily limit on this server account is reached"})
+    return out
+
+
+def _user_spent(st: dict) -> dict:
+    by = st.get("spent_by_user")
+    mine = by.get(shared_accts.user() or "unknown") if isinstance(by, dict) else None
+    out = {}
+    for k, v in (mine.items() if isinstance(mine, dict) else ()):
+        try:
+            out[k] = float(v or 0)
+        except (TypeError, ValueError):
+            continue
+    return out
 
 
 def is_available(name: str, now: dt.datetime | None = None) -> bool:
@@ -204,50 +261,63 @@ def available(names=None, now: dt.datetime | None = None) -> list[dict]:
     return [a for a in accounts() if (names is None or a.get("name") in names) and is_available(a.get("name"), now)]
 
 
-def mark_exhausted(name: str, until: dt.datetime | None = None, reason: str = "", now: dt.datetime | None = None) -> None:
-    now = _now(now)
+def _set_exhausted(name: str, st: dict, until: dt.datetime | None, reason: str, now: dt.datetime) -> None:
     if until is None:
         future = [t for _r, t in _readings(name) if t > now]
         until = min(future) if future else now + dt.timedelta(minutes=_num("exhausted_default_min", 60))
-    st = _load(name)
     st["exhausted_until"] = _iso(until)
-    st["exhausted_reason"] = reason or "usage limit reached"
-    _save(name, st)
+    st["exhausted_reason"] = _clean(name, reason or "usage limit reached")
+
+
+def mark_exhausted(name: str, until: dt.datetime | None = None, reason: str = "", now: dt.datetime | None = None) -> None:
+    now = _now(now)
+    _update(name, lambda st: _set_exhausted(name, st, until, reason, now))
 
 
 def mark_failed(name: str, kind: str, detail: str = "", now: dt.datetime | None = None) -> None:
     now = _now(now)
-    st = _load(name)
-    errs = [e for e in (st.get("errors") or []) if isinstance(e, dict)]
-    errs.append({"at": _iso(now), "kind": kind, "detail": str(detail)[:500]})
-    st["errors"] = errs[-MAX_ERRORS:]
-    if kind == "rate_limit":
-        _save(name, st)
-        mark_exhausted(name, reason=str(detail)[:200] or "rate limit", now=now)
-        return
-    if kind == "auth":
-        st["cooldown_until"] = _iso(now + dt.timedelta(minutes=_num("auth_cooldown_min", 60)))
-        st["cooldown_kind"], st["cooldown_reason"] = "auth", "authentication failed"
-    elif kind == "overload":
-        st["cooldown_until"] = _iso(now + dt.timedelta(seconds=_num("overload_cooldown_s", 120)))
-        st["cooldown_kind"], st["cooldown_reason"] = "overload", "provider overloaded"
-    _save(name, st)
+
+    def fn(st: dict) -> None:
+        errs = [e for e in (st.get("errors") or []) if isinstance(e, dict)]
+        errs.append({"at": _iso(now), "kind": kind, "detail": _clean(name, detail)[:500]})
+        st["errors"] = errs[-MAX_ERRORS:]
+        if kind == "rate_limit":
+            _set_exhausted(name, st, None, _clean(name, detail)[:200] or "rate limit", now)
+        elif kind == "auth":
+            st["cooldown_until"] = _iso(now + dt.timedelta(minutes=_num("auth_cooldown_min", 60)))
+            st["cooldown_kind"], st["cooldown_reason"] = "auth", "authentication failed"
+        elif kind == "overload":
+            st["cooldown_until"] = _iso(now + dt.timedelta(seconds=_num("overload_cooldown_s", 120)))
+            st["cooldown_kind"], st["cooldown_reason"] = "overload", "provider overloaded"
+
+    _update(name, fn)
 
 
 def mark_ok(name: str) -> None:
-    st = _load(name)
-    for k in ("cooldown_until", "cooldown_kind", "cooldown_reason"):
-        st.pop(k, None)
-    _save(name, st)
+    def fn(st: dict) -> None:
+        for k in ("cooldown_until", "cooldown_kind", "cooldown_reason"):
+            st.pop(k, None)
+
+    _update(name, fn)
 
 
 def report_cost(name: str, usd: float, now: dt.datetime | None = None) -> None:
     day = _now(now).date().isoformat()
-    st = _load(name)
-    spent = st.get("spent") if isinstance(st.get("spent"), dict) else {}
-    spent[day] = round(float(spent.get(day, 0) or 0) + float(usd or 0), 6)
-    st["spent"] = dict(sorted(spent.items())[-30:])
-    _save(name, st)
+    shared = is_shared(name)
+
+    def fn(st: dict) -> None:
+        spent = st.get("spent") if isinstance(st.get("spent"), dict) else {}
+        spent[day] = round(float(spent.get(day, 0) or 0) + float(usd or 0), 6)
+        st["spent"] = dict(sorted(spent.items())[-30:])
+        if shared:
+            by = st.get("spent_by_user") if isinstance(st.get("spent_by_user"), dict) else {}
+            u = shared_accts.user() or "unknown"
+            mine = by.get(u) if isinstance(by.get(u), dict) else {}
+            mine[day] = round(float(mine.get(day, 0) or 0) + float(usd or 0), 6)
+            by[u] = dict(sorted(mine.items())[-31:])
+            st["spent_by_user"] = by
+
+    _update(name, fn)
 
 
 # ----------------------------------------------------------------------------- routing decisions log
