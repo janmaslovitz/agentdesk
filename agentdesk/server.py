@@ -3439,7 +3439,7 @@ class Handler(BaseHTTPRequestHandler):
             name = core.import_folder_name(q.get("name", ""), q.get("url", ""), q.get("filename", ""))
             return self.json({"folder": name, "path": str(core.preview_import_dir(name))})
         if parts == ["api", "overview"]:
-            return self.json({**overview(), "desktop": desktop()})  # desktop: folder pickers work
+            return self.json({**overview(), "desktop": desktop(), "can_manage": self.can_manage_accounts()})  # desktop: folder pickers work
         if parts == ["api", "roles"]:
             q = {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).items()}
             try:

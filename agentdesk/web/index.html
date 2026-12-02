@@ -198,7 +198,7 @@ button.sm, .menu > summary { padding: 2px 8px; font-size: 12px; }
   <h2>Auto-runner</h2>
   <div class="acct"><label><input type="checkbox" id="autoGlobal" onchange="toggleAuto(null, this.checked)"> Manage all projects automatically</label>
     <div class="m">Starts the next ready task, recovers and retries a crashed run once, flags the rest. Never merges or pushes.</div></div>
-  <h2>Accounts <span><button onclick="openDlg('dAccounts')">Roles</button> <button onclick="openDlg('dAccount')">+ Add</button></span></h2>
+  <h2>Accounts <span id="acctTools"><button onclick="openDlg('dAccounts')">Roles</button> <button onclick="openDlg('dAccount')">+ Add</button></span></h2>
   <div id="accounts"></div>
   <div class="spacer"></div>
   <div id="upd" style="display:none;margin:6px 0"><button id="updBtn" onclick="installUpdate()"></button>
@@ -953,15 +953,17 @@ async function refreshAllOnce() {
       <div class="m">${done}/${total} done${c.blocked?` · ${c.blocked} blocked`:""} · ${money(p.spent_usd)} · ${esc(p.account)}${p.disk?` · <span title="Disk use${p.disk.warn?": over the limit, see Disk":""}" style="${p.disk.warn?"color:var(--warn)":""}">${p.disk.warn?"⚠ ":""}${bytesText(p.disk.total)}</span>`:""}</div></div>`;
   }).join("") || `<div class="muted">No projects yet.</div>`;
   if (ov.version && $("ver")) $("ver").textContent = `AgentDesk v${ov.version.version}` + (ov.version.commit ? ` · ${ov.version.commit}` : "") + (ov.version.built ? ` · built ${ov.version.built}` : "");
+  const cm = ov.can_manage !== false;  // false: a non-admin behind the gateway sees accounts, never changes them
+  $("acctTools").innerHTML = cm ? `<button onclick="openDlg('dAccounts')">Roles</button> <button onclick="openDlg('dAccount')">+ Add</button>` : `<button onclick="openDlg('dAccounts')">Usage</button>`;
   $("accounts").innerHTML = ov.accounts.map(a => {
     const lims = Object.values(a.usage||{}), u = lims.length ? Math.max(...lims.map(l => l.utilization||0)) : null;
     return `<div class="acct"><span class="dot${a.ready?" on":""}"></span><b>${esc(a.name)}</b> <span class="muted">${a.kind==="api_key"?"API key":a.kind==="custom"?"custom":"subscription"}</span>
       <div class="m" style="color:${a.ready?"var(--ok,#3fb950)":"var(--warn,#d29922)"}">${a.ready?`Connected${a.email?" as "+esc(a.email):""}`:(a.kind==="api_key"||a.kind==="custom"?"Key not set":"Not connected")}</div>
-      <div class="m">${esc(a.where)} <button style="padding:2px 8px;font-size:12px" onclick="arOpen('${esc(a.name)}')">Edit / roles</button></div>
+      <div class="m">${esc(a.where)} ${cm ? `<button style="padding:2px 8px;font-size:12px" onclick="arOpen('${esc(a.name)}')">Edit / roles</button>` : ""}</div>
       ${a.kind==="custom"?"":`<div class="m">${readingText(a.reading, a.max_age_min, a.auto_error)}</div>`}
-      ${a.kind==="custom"?"":`<div style="margin-top:4px">Current usage: <input id="mu_${esc(a.name)}" type="number" min="0" max="100" step="1" style="width:56px" value="${a.reading&&a.reading.source==="manual"?Math.round(a.reading.utilization*100):""}"> %
+      ${a.kind==="custom"||!cm?"":`<div style="margin-top:4px">Current usage: <input id="mu_${esc(a.name)}" type="number" min="0" max="100" step="1" style="width:56px" value="${a.reading&&a.reading.source==="manual"?Math.round(a.reading.utilization*100):""}"> %
         <button style="padding:2px 8px;font-size:12px" onclick="saveUsage('${esc(a.name)}')">Save</button></div>`}
-      ${a.kind!=="api_key"&&a.kind!=="custom"?`<button style="margin-top:4px;padding:2px 8px;font-size:12px" onclick="login('${esc(a.name)}')">Log in</button>`:""}</div>`;
+      ${cm&&a.kind!=="api_key"&&a.kind!=="custom"?`<button style="margin-top:4px;padding:2px 8px;font-size:12px" onclick="login('${esc(a.name)}')">Log in</button>`:""}</div>`;
   }).join("");
   refresh();
 }
