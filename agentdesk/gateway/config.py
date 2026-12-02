@@ -7,6 +7,7 @@ import tomllib
 from pathlib import Path
 
 from .. import storage
+from . import shared_accounts
 
 DEFAULTS: dict = {
     "host": "0.0.0.0",
@@ -33,6 +34,8 @@ DEFAULTS: dict = {
     "log_max_mb": 10.0,            # rotate audit.log and the instance logs at this size ...
     "log_keep": 5,                 # ... keeping this many old files
     "min_free_gb": 1.0,            # the watchdog stops pinging (systemd restarts the service) below this much free disk
+    "accounts": [],                # shared accounts for everyone / chosen users: [[accounts]] tables (see EXAMPLE)
+    "shared_state_dir": "",        # where instances keep the shared accounts' usage (default <home>/shared-accounts)
     **storage.DEFAULTS,            # disk budget, quotas, build cleanup, shared caches (docs/SERVER.md, "Disk budget")
 }
 
@@ -61,6 +64,17 @@ quota_gb = 50               # per user; `agentdesk-server user quota NAME GB` se
 # build_stale_days = 2   build_max_target_gb = 20   build_max_project_gb = 60   worktree_ttl_hours = 24   max_worktrees = 10
 # clone_depth = 0   partial_clone = false   max_upload_mb = 200   shared_target = false   cache_dedupe = false
 # [cache_caps_gb] is a table: cache_caps_gb = { cargo = 30, npm = 15, pip = 10, uv = 15, go = 10, gradle = 20 }
+
+# Shared accounts: one provider key for the whole server; the key stays in the gateway's environment (key_env) or
+# in key_file, instances only get AGENTDESK_SHARED_KEY_<NAME>. users = ["*"] means everyone; the limit is USD per day.
+# [[accounts]]
+# name = "team-glm"
+# base_url = "https://api.example.com/anthropic"
+# key_env = "TEAM_GLM_KEY"
+# models = { haiku = "glm-air", sonnet = "glm-4.6", opus = "glm-4.6" }
+# users = ["alice"]
+# user_limit_usd = 5.0
+# user_limits = { alice = 10.0 }
 """
 
 
@@ -97,6 +111,10 @@ def load(home: Path) -> dict:
         cfg[k] = v
     if bool(cfg["tls_cert"]) != bool(cfg["tls_key"]):
         raise SystemExit(f"agentdesk gateway: {f}: set both tls_cert and tls_key (or neither)")
+    try:
+        cfg["accounts"] = shared_accounts.parse(raw.get("accounts", []))
+    except ValueError as e:
+        raise SystemExit(f"agentdesk gateway: {f}: {e}")
     bad = storage.validate(cfg)
     if bad:
         raise SystemExit(f"agentdesk gateway: {f}: {bad}")
