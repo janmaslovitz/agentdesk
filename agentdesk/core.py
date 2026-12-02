@@ -3442,24 +3442,52 @@ def read_activity(p: Project, task_id: str, limit: int = 500) -> list[dict]:
     return out
 
 
+_FAILOVER_KINDS = ("rate_limit", "auth", "overload")
+
+
+def _fail_over(p: "Project", store: "Store", d, kind: str | None, detail: str, act=None, task_id: str | None = None):
+    """A call of a role failed on its account (usage limit, login, overload): the next account routing offers, or
+    None (other errors, policy "fixed", nothing left). Marks the account, logs the new decision and the fallback."""
+    if kind not in _FAILOVER_KINDS:
+        return None
+    from . import routing
+    nd = routing.next_after_failure(p, d, kind, detail[:300], log=store.log)
+    if nd is None:
+        return None
+    routing.log_decision(nd, store.log, task=task_id)
+    store.log(f"{task_id or d.role}: {d.name} failed ({kind}: {detail[:120]}); continuing on {nd.name}")
+    if act is not None:
+        act.add("fallback", account=nd.name, text=f"{d.name}: {kind}: {detail[:200]}")
+    return nd
+
+
+def _run_account(d, configured: str) -> str:
+    """The account name for run records and the Activity: the configured one under policy "fixed" (as before routing
+    existed; empty = the project's account), else the chosen one."""
+    return configured if d.policy == "fixed" else d.name
+
+
+def _rejected(msg) -> bool:
+    return isinstance(msg, RateLimitEvent) and str(msg.rate_limit_info.status) == "rejected"
+
+
 async def route(p: Project, store: Store, task: Task, meter: Meter) -> dict:
     if task.tier in TIER_ORDER:  # the task file decides: no model call
         Activity(p, task.id, "router").add("routed", tier=task.tier, text="set in the task file")
         return {"tier": task.tier, "why": "set in the task file", "brief": task.body, "effort": task.effort}
     _load_sdk()
+    from . import routing
     r = settings()["router"]
-    opts = options(p, role="router", log=store.log, account=role_account(p, r.get("account"), store.log), model=r["model"],
-                   max_turns=int(r["max_turns"]), max_budget_usd=float(r["budget_usd"]), cwd=str(p.repo),
-                   allowed_tools=["Read", "Grep", "Glob"], disallowed_tools=["Edit", "Write", "Bash", "PowerShell"],
-                   permission_mode="default", setting_sources=["project"], output_format={"type": "json_schema", "schema": ROUTER_SCHEMA})
+    d = routing.choose(p, "router", model=r["model"], pinned=str(r.get("account") or ""), log=store.log)
+    routing.log_decision(d, store.log, task=task.id)
     result = None
     tok = meter.begin()
-    delays, tries = network_delays(), 0
-    r_acct = role_account(p, r.get("account"), lambda *_: None)
+    delays = network_delays()
     act = Activity(p, task.id, "router")
-    act.add("start", tier="router", model=r["model"], effort=r.get("effort"))
+    run_acct = _run_account(d, "")
+    act.add("start", tier="router", model=r["model"], effort=r.get("effort"), **({"account": run_acct} if run_acct else {}))
     try:
-        result = await _route_loop(p, store, task, meter, opts, r, act, tok, delays, r_acct)
+        result = await _route_loop(p, store, task, meter, d, r, act, tok, delays)
     finally:
         meter.release(tok)
     if not result or result.get("tier") not in TIER_ORDER:
@@ -3468,22 +3496,40 @@ async def route(p: Project, store: Store, task: Task, meter: Meter) -> dict:
     return result
 
 
-async def _route_loop(p: Project, store: Store, task: Task, meter: Meter, opts, r: dict, act, tok: dict, delays: list, acct: dict | None = None) -> dict | None:
-    acct = acct if acct is not None else p.account
+async def _route_loop(p: Project, store: Store, task: Task, meter: Meter, d, r: dict, act, tok: dict, delays: list) -> dict | None:
+    """Ask the router (on the account of routing decision `d`); a usage limit, login or overload failure moves the
+    call to the next account routing offers."""
     result, tries = None, 0
     while True:
+        acct = d.account
+        run_acct = _run_account(d, "")
+        opts = options(p, role="router", log=store.log, account=acct, model=r["model"],
+                       max_turns=int(r["max_turns"]), max_budget_usd=float(r["budget_usd"]), cwd=str(p.repo),
+                       allowed_tools=["Read", "Grep", "Glob"], disallowed_tools=["Edit", "Write", "Bash", "PowerShell"],
+                       permission_mode="default", setting_sources=["project"], output_format={"type": "json_schema", "schema": ROUTER_SCHEMA})
+        switch = None
         try:
             async for msg in query(prompt=ROUTER_PROMPT.format(notes=store.notes(), id=task.id, title=task.title, body=task.body), options=opts):
                 cost = call_cost(acct, r["model"], msg) if isinstance(msg, ResultMessage) else None
-                meter.see(msg, cost=cost)
+                meter.see(msg, cost=cost, acct=d.name or None)
                 act.see(msg)
+                if _rejected(msg):
+                    switch = _fail_over(p, store, d, "rate_limit", f"usage limit reached ({msg.rate_limit_info.rate_limit_type or 'limit'})", act, task.id)
+                    if switch is not None:
+                        break
                 if isinstance(msg, ResultMessage):
                     entry = meter.state["tasks"].setdefault(task.id, {"title": task.title})
                     entry.setdefault("runs", []).append({"tier": "router", "model": r["model"], "effort": r.get("effort"),
+                                                         **({"account": run_acct} if run_acct else {}),
                                                          "cost_usd": cost, "turns": msg.num_turns,
                                                          "error": msg.is_error, "tokens": usage_tokens(msg.usage), "at": dt.datetime.now().isoformat(timespec="seconds"),
                                                          **meter.end(tok), **cost_source(acct, r["model"])})
                     store.save(meter.state)
+                    if msg.is_error:
+                        text = str(msg.result or msg.subtype or "")
+                        switch = _fail_over(p, store, d, _classify(text), text, act, task.id)
+                        if switch is not None:
+                            break
                     if isinstance(msg.structured_output, dict):
                         result = msg.structured_output
                     elif msg.result and (m := re.search(r"\{.*\}", msg.result, re.S)):
@@ -3491,15 +3537,29 @@ async def _route_loop(p: Project, store: Store, task: Task, meter: Meter, opts, 
                             result = json.loads(m.group(0))
                         except ValueError:
                             pass
-            break
+            if switch is None:
+                break
         except Exception as e:
-            if not is_transient(e) or tries >= len(delays):
-                raise
-            store.log(f"{task.id}: network error while routing ({str(e)[:120] or type(e).__name__}); retrying in {delays[tries]:g}s")
-            act.add("network_retry", text=str(e)[:200] or type(e).__name__, delay_s=delays[tries])
-            await asyncio.sleep(delays[tries])
-            tries += 1
+            switch = _fail_over(p, store, d, _classify(f"{type(e).__name__}: {e} {getattr(e, 'stderr', '') or ''}"), str(e), act, task.id)
+            if switch is None:
+                if not is_transient(e) or tries >= len(delays):
+                    raise
+                store.log(f"{task.id}: network error while routing ({str(e)[:120] or type(e).__name__}); retrying in {delays[tries]:g}s")
+                act.add("network_retry", text=str(e)[:200] or type(e).__name__, delay_s=delays[tries])
+                await asyncio.sleep(delays[tries])
+                tries += 1
+        if switch is not None:
+            d, result = switch, None
+            meter.release(tok)
+            tok.update(meter.begin())
+            run_acct = _run_account(d, "")
+            act.add("start", tier="router", model=r["model"], effort=r.get("effort"), **({"account": run_acct} if run_acct else {}))
     return result
+
+
+def _classify(text) -> str | None:
+    from . import acctmgr
+    return acctmgr.classify_error(text)
 
 
 ARCHITECT_SCHEMA = {"type": "object", "required": ["summary", "tasks"], "properties": {
@@ -3590,48 +3650,89 @@ async def architect(p: Project, goal: str) -> dict:
     gates = "; ".join(p.cfg.get("gates", {}).get("quick", [])) or "(none)"
     open_tasks = [t for t in load_tasks(p) if state["tasks"].get(t.id, {}).get("status") != "done"]
     queued = "\n".join(f"- {t.id}: {t.title}" + (f" (after {', '.join(t.depends)})" if t.depends else "") for t in open_tasks[:40]) or "(none)"
-    opts = options(p, role="router", log=store.log, account=role_account(p, a.get("account"), store.log), model=a["model"],
-                   effort=a.get("effort"), max_turns=int(a["max_turns"]),
-                   max_budget_usd=float(a["budget_usd"]), cwd=str(p.repo), allowed_tools=["Read", "Grep", "Glob"],
-                   disallowed_tools=["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "PowerShell"], permission_mode="default",
-                   setting_sources=["project"], output_format={"type": "json_schema", "schema": ARCHITECT_SCHEMA})
-    message = ARCHITECT_PROMPT.format(max_tasks=MAX_PLAN_TASKS, gates=gates, queued=queued, notes=store.notes(), goal=goal.strip())
+    from . import routing
+    d = routing.choose(p, "architect", model=a["model"], pinned=str(a.get("account") or ""), log=store.log)
+    routing.log_decision(d, store.log, task="_architect")
+
+    def on(dec) -> ClaudeAgentOptions:
+        return options(p, role="router", log=store.log, account=dec.account, model=a["model"],
+                       effort=a.get("effort"), max_turns=int(a["max_turns"]),
+                       max_budget_usd=float(a["budget_usd"]), cwd=str(p.repo), allowed_tools=["Read", "Grep", "Glob"],
+                       disallowed_tools=["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "PowerShell"], permission_mode="default",
+                       setting_sources=["project"], output_format={"type": "json_schema", "schema": ARCHITECT_SCHEMA})
+
+    first = message = ARCHITECT_PROMPT.format(max_tasks=MAX_PLAN_TASKS, gates=gates, queued=queued, notes=store.notes(), goal=goal.strip())
     act = Activity(p, "_architect", "architect")
-    act.add("start", tier="architect", model=a["model"], effort=a.get("effort"), text=goal[:ACTIVITY_TEXT])
+
+    def started() -> None:
+        run_acct = _run_account(d, "")
+        act.add("start", tier="architect", model=a["model"], effort=a.get("effort"), text=goal[:ACTIVITY_TEXT],
+                **({"account": run_acct} if run_acct else {}))
+
+    started()
     store.log(f"architect: designing a plan ({a['model']}{', ' + a['effort'] if a.get('effort') else ''})")
-    norm, problems, warnings, cost = None, ["no answer"], [], 0.0
+    norm, problems, warnings, cost, raw = None, ["no answer"], [], 0.0, None
     rounds = max(0, int(a.get("rounds", 3)))
-    a_acct = role_account(p, a.get("account"), lambda *_: None)
-    async with ClaudeSDKClient(options=opts) as client:
-        for rnd in range(rounds + 1):
-            await client.query(message)
-            raw = None
-            async for msg in client.receive_response():
-                mcost = call_cost(a_acct, a["model"], msg) if isinstance(msg, ResultMessage) else None
-                meter.see(msg, cost=mcost)
-                act.see(msg)
-                if isinstance(msg, ResultMessage):
-                    cost += mcost or 0.0
-                    if msg.subtype == "error_max_budget_usd":
-                        problems = ["the architect's budget ran out"]
-                    if isinstance(msg.structured_output, dict):
-                        raw = msg.structured_output
-                    elif msg.result and (m := re.search(r"\{.*\}", msg.result, re.S)):
-                        try:
-                            raw = json.loads(m.group(0))
-                        except ValueError:
-                            raw = None
-            if raw is None:
-                problems = ["the answer was not the plan JSON"]
-            else:
-                norm, problems, warnings = architect_review(p, raw)
-            act.add("check", ok=not problems, text="; ".join(problems + warnings)[:ACTIVITY_TEXT] or "plan ok")
-            if norm is not None and not problems and not warnings:
-                break
-            if rnd == rounds or "budget ran out" in " ".join(problems):
-                break
-            store.log(f"architect: round {rnd + 1}: " + "; ".join(problems + warnings)[:300])
-            message = ARCHITECT_FIX.format(problems="\n".join(f"- {x}" for x in problems + warnings))
+    rnd, fix = 0, None
+    while rnd <= rounds:
+        # A limit / login / overload failure moves the plan to the next account routing offers: a fresh session there,
+        # the same round (the old session belongs to the old account).
+        switch = None
+        a_acct = d.account
+        try:
+            async with ClaudeSDKClient(options=on(d)) as client:
+                while rnd <= rounds:
+                    await client.query(message)
+                    raw = None
+                    async for msg in client.receive_response():
+                        mcost = call_cost(a_acct, a["model"], msg) if isinstance(msg, ResultMessage) else None
+                        meter.see(msg, cost=mcost, acct=d.name or None)
+                        act.see(msg)
+                        if _rejected(msg):
+                            switch = _fail_over(p, store, d, "rate_limit", f"usage limit reached ({msg.rate_limit_info.rate_limit_type or 'limit'})", act, "_architect")
+                            if switch is not None:
+                                break
+                        if isinstance(msg, ResultMessage):
+                            cost += mcost or 0.0
+                            if msg.is_error:
+                                text = str(msg.result or msg.subtype or "")
+                                switch = _fail_over(p, store, d, _classify(text), text, act, "_architect")
+                                if switch is not None:
+                                    break
+                            if msg.subtype == "error_max_budget_usd":
+                                problems = ["the architect's budget ran out"]
+                            if isinstance(msg.structured_output, dict):
+                                raw = msg.structured_output
+                            elif msg.result and (m := re.search(r"\{.*\}", msg.result, re.S)):
+                                try:
+                                    raw = json.loads(m.group(0))
+                                except ValueError:
+                                    raw = None
+                    if switch is not None:
+                        break
+                    if raw is None:
+                        problems = ["the answer was not the plan JSON"]
+                    else:
+                        norm, problems, warnings = architect_review(p, raw)
+                    act.add("check", ok=not problems, text="; ".join(problems + warnings)[:ACTIVITY_TEXT] or "plan ok")
+                    if norm is not None and not problems and not warnings:
+                        rnd = rounds + 1
+                        break
+                    if rnd == rounds or "budget ran out" in " ".join(problems):
+                        rnd = rounds + 1
+                        break
+                    store.log(f"architect: round {rnd + 1}: " + "; ".join(problems + warnings)[:300])
+                    message = fix = ARCHITECT_FIX.format(problems="\n".join(f"- {x}" for x in problems + warnings))
+                    rnd += 1
+        except Exception as e:
+            switch = _fail_over(p, store, d, _classify(f"{type(e).__name__}: {e} {getattr(e, 'stderr', '') or ''}"), str(e), act, "_architect")
+            if switch is None:
+                raise
+        if switch is not None:
+            d = switch
+            # the new session has not seen the goal: the whole task again (plus the checker's complaint, if any)
+            message = f"{first}\n\n{fix}" if fix else first
+            started()
     if norm is None or problems:
         store.log(f"architect: no usable plan ({'; '.join(problems)[:300]}); spent {cost:.2f} USD")
         raise RuntimeError("the architect gave no usable plan: " + "; ".join(problems))
@@ -3702,40 +3803,62 @@ async def review_attempt(p: Project, store: Store, task: Task, wt: Path, summary
     _load_sdk()
     rc = review_cfg()
     act = Activity(p, task.id, "reviewer")
-    acct = role_account(p, rc["account"], store.log)
     try:
+        from . import routing
+        d = routing.choose(p, "reviewer", model=rc["model"], pinned=rc["account"], log=store.log)
+        routing.log_decision(d, store.log, task=task.id)
         status, diff = await asyncio.to_thread(attempt_diff, wt)
         prompt = REVIEW_PROMPT.format(id=task.id, title=task.title, body=task.body[:8000], summary=(summary or "")[-4000:],
                                       cut=40000, status=status, diff=diff)
-        opts = options(p, account=acct, model=rc["model"], effort=rc["effort"], max_turns=rc["max_turns"], max_budget_usd=rc["budget_usd"],
-                       cwd=str(wt), allowed_tools=["Read", "Grep", "Glob"], permission_mode="default", setting_sources=["project"],
-                       disallowed_tools=["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "PowerShell"],
-                       output_format={"type": "json_schema", "schema": REVIEW_SCHEMA})
-        act.add("start", tier="review", model=resolve_model(acct, rc["model"]), effort=rc["effort"],
-                **({"account": rc["account"]} if rc["account"] else {}))
-        tok = meter.begin()
         verdict = None
-        try:
-            async for msg in query(prompt=prompt, options=opts):
-                rcost = call_cost(acct, rc["model"], msg) if isinstance(msg, ResultMessage) else None
-                meter.see(msg, cost=rcost)
-                act.see(msg)
-                if isinstance(msg, ResultMessage):
-                    meter.state["tasks"].setdefault(task.id, {}).setdefault("runs", []).append(
-                        {"tier": "review", "model": resolve_model(acct, rc["model"]), "effort": rc["effort"],
-                         "account": rc["account"], "cost_usd": rcost,
-                         "turns": msg.num_turns, "error": msg.is_error, "tokens": usage_tokens(msg.usage),
-                         "at": dt.datetime.now().isoformat(timespec="seconds"), **meter.end(tok), **cost_source(acct, rc["model"])})
-                    store.save(meter.state)
-                    if isinstance(msg.structured_output, dict):
-                        verdict = msg.structured_output
-                    elif msg.result and (m := re.search(r"\{.*\}", msg.result, re.S)):
-                        try:
-                            verdict = json.loads(m.group(0))
-                        except ValueError:
-                            verdict = None
-        finally:
-            meter.release(tok)
+        while True:  # a limit / login / overload failure retries on the next account routing offers
+            acct = d.account
+            run_acct = _run_account(d, rc["account"])
+            opts = options(p, account=acct, model=rc["model"], effort=rc["effort"], max_turns=rc["max_turns"], max_budget_usd=rc["budget_usd"],
+                           cwd=str(wt), allowed_tools=["Read", "Grep", "Glob"], permission_mode="default", setting_sources=["project"],
+                           disallowed_tools=["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "PowerShell"],
+                           output_format={"type": "json_schema", "schema": REVIEW_SCHEMA})
+            act.add("start", tier="review", model=resolve_model(acct, rc["model"]), effort=rc["effort"],
+                    **({"account": run_acct} if run_acct else {}))
+            tok = meter.begin()
+            verdict, switch = None, None
+            try:
+                async for msg in query(prompt=prompt, options=opts):
+                    rcost = call_cost(acct, rc["model"], msg) if isinstance(msg, ResultMessage) else None
+                    meter.see(msg, cost=rcost, acct=d.name or None)
+                    act.see(msg)
+                    if _rejected(msg):
+                        switch = _fail_over(p, store, d, "rate_limit", f"usage limit reached ({msg.rate_limit_info.rate_limit_type or 'limit'})", act, task.id)
+                        if switch is not None:
+                            break
+                    if isinstance(msg, ResultMessage):
+                        meter.state["tasks"].setdefault(task.id, {}).setdefault("runs", []).append(
+                            {"tier": "review", "model": resolve_model(acct, rc["model"]), "effort": rc["effort"],
+                             "account": run_acct, "cost_usd": rcost,
+                             "turns": msg.num_turns, "error": msg.is_error, "tokens": usage_tokens(msg.usage),
+                             "at": dt.datetime.now().isoformat(timespec="seconds"), **meter.end(tok), **cost_source(acct, rc["model"])})
+                        store.save(meter.state)
+                        if msg.is_error:
+                            text = str(msg.result or msg.subtype or "")
+                            switch = _fail_over(p, store, d, _classify(text), text, act, task.id)
+                            if switch is not None:
+                                break
+                        if isinstance(msg.structured_output, dict):
+                            verdict = msg.structured_output
+                        elif msg.result and (m := re.search(r"\{.*\}", msg.result, re.S)):
+                            try:
+                                verdict = json.loads(m.group(0))
+                            except ValueError:
+                                verdict = None
+            except Exception as e:
+                switch = _fail_over(p, store, d, _classify(f"{type(e).__name__}: {e} {getattr(e, 'stderr', '') or ''}"), str(e), act, task.id)
+                if switch is None:
+                    raise
+            finally:
+                meter.release(tok)
+            if switch is None:
+                break
+            d = switch
     except Exception as e:  # the review is a safety net, never a gate that can break a run
         store.log(f"{task.id}: review skipped ({type(e).__name__}: {str(e)[:160]})")
         return {"verdict": "pass", "problems": []}
