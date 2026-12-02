@@ -214,20 +214,103 @@ class Admin:
     def __init__(self, gw):
         self.gw = gw
         self.accounts = AccountStore(gw.home)
+        from .shared_store import SharedStore  # (here: shared_store -> shared_accounts imports this module)
+        self.shared_store = SharedStore(gw.home)
 
-    # -- server accounts (server.toml), read-only; never a key, key_file or key_env
+    # -- shared accounts: server.toml (read-only) and the admin's own (shared store); never a key, key_file,
+    #    secret_file or key_env
     def shared_accounts(self) -> list[dict]:
         from . import shared_accounts as sa
         gw = self.gw
         state = getattr(gw, "shared_state", None) or sa.state_dir(gw.home, gw.cfg)
         rows = []
-        for d in gw.cfg.get("accounts") or []:
+        for d in gw.shared_defs():
             u = sa.usage(state, d["name"])
+            source = "admin" if d.get("source") == "admin" else "server"
             rows.append({"name": d["name"], "kind": d["kind"], "strength": d.get("strength"), "users": list(d.get("users") or []),
                          "user_limit_usd": d.get("user_limit_usd"), "user_limits": dict(d.get("user_limits") or {}),
                          "has_key": bool(sa.resolve_key(d)), "status": u["status"], "until": u.get("until"),
-                         "spent_by_user": u["spent_by_user"]})
+                         "spent_by_user": u["spent_by_user"], "source": source, "editable": source == "admin",
+                         "provider": sa.provider_of(d), "base_url": d.get("base_url", ""),
+                         "models": dict(d.get("models") or {}), "tokens_by_user": u["tokens_by_user"],
+                         "totals_by_user": u["totals_by_user"]})
         return rows
+
+    def server_account_names(self) -> set[str]:
+        return {d["name"] for d in self.gw.cfg.get("accounts") or []}
+
+    def restart_needed(self, before: dict | None, after: dict | None, key_changed: bool) -> list[str]:
+        """Running users whose instance environment no longer matches: the key reaches an instance only at start."""
+        from . import shared_accounts as sa
+        was = {u["username"] for u in self.gw.users.list() if before and sa.allowed([before], u["username"])}
+        now = {u["username"] for u in self.gw.users.list() if after and sa.allowed([after], u["username"])}
+        stale = (now - was) | (was - now) | (now if key_changed else set())
+        running = {i["username"] for i in self.gw.instances.status()}
+        return sorted(stale & running)
+
+    def put_shared_account(self, d: dict, by: str, edit: str | None = None) -> dict:
+        """POST /admin/api/shared-accounts (create or update an admin account) and .../<name> (edit `edit`)."""
+        from .shared_store import SharedStoreError
+        name = edit if edit is not None else str(d.get("name", "")).strip()
+        if edit is not None:
+            if edit in self.server_account_names():
+                raise AdminError("defined in server.toml", 403)
+            if str(d.get("name", edit)).strip() not in ("", edit):
+                raise AdminError("an account can't be renamed")
+            if self.shared_store.get(edit) is None:
+                raise AdminError("no such account", 404)
+        key = str(d.get("key", ""))
+        try:
+            users_raw = str(d.get("users", "")).strip()
+            users = ["*"] if users_raw == "*" else sorted({x.strip() for x in users_raw.split(",") if x.strip()})
+            lim = str(d.get("user_limit_usd", "")).strip()
+            try:
+                limit = None if lim == "" else float(lim)
+            except ValueError:
+                raise AdminError("user_limit_usd must be a number >= 0 (or empty for no limit)")
+            limits = None
+            if str(d.get("user_limits", "")).strip():
+                try:
+                    limits = json.loads(d["user_limits"])
+                except ValueError:
+                    raise AdminError("user_limits must be a JSON object of user name: daily USD")
+            before = self.shared_store.get(name)
+            stored = self.shared_store.put({
+                "name": name, "provider": str(d.get("provider", "")).strip(),
+                "base_url": str(d.get("base_url", "")).strip(), "strength": str(d.get("strength", "")).strip(),
+                "models": {t: str(d.get(f"model_{t}", "")).strip() for t in MODEL_TIERS},
+                "users": users, "user_limit_usd": limit, "user_limits": limits, "key": key,
+            }, by, reserved=self.server_account_names())
+        except SharedStoreError as e:
+            raise AdminError(redact(human_error(e), key.strip()), e.code)
+        except OSError as e:
+            raise AdminError(redact(f"the account can't be saved: {e}", key.strip()), 503)
+        restart = self.restart_needed(before, stored, bool(key.strip()))
+        self.gw.audit.log("shared account saved", by=by, account=name, provider=stored.get("provider"))
+        self.after_shared_change()
+        return {"ok": True, "account": name, "restart_needed": restart}
+
+    def delete_shared_account(self, name: str, by: str) -> dict:
+        from .shared_store import SharedStoreError
+        if name in self.server_account_names():
+            raise AdminError("defined in server.toml", 403)
+        try:
+            before = self.shared_store.get(name)
+            if before is None or not self.shared_store.delete(name):
+                raise AdminError("no such account", 404)
+        except SharedStoreError as e:
+            raise AdminError(human_error(e), e.code)
+        restart = self.restart_needed(before, None, False)
+        self.gw.audit.log("shared account removed", by=by, account=name)
+        self.after_shared_change()
+        return {"ok": True, "account": name, "restart_needed": restart}
+
+    def after_shared_change(self) -> None:
+        gw = self.gw
+        if gw.shared_defs() and hasattr(gw, "make_shared_state"):
+            gw.make_shared_state()
+        if hasattr(gw, "refresh_shared_files"):
+            gw.refresh_shared_files()
 
     # -- users
     def user_rows(self) -> list[dict]:
@@ -438,8 +521,16 @@ def route_api(h, ad: Admin, user: dict, parts: list[str]) -> None:
 
     n = len(parts)
     head = parts[0]
-    if head == "shared-accounts" and n == 1 and get:
-        return h.json({"accounts": ad.shared_accounts()})
+    if head == "shared-accounts":
+        if n == 1 and get:
+            from .shared_store import PROVIDERS
+            return h.json({"accounts": ad.shared_accounts(), "providers": PROVIDERS})
+        if n == 1 and post:
+            return h.json(ad.put_shared_account(body(), by))
+        if n == 2 and post:
+            return h.json(ad.put_shared_account(body(), by, edit=parts[1]))
+        if n == 3 and parts[2] == "delete" and post:
+            return h.json(ad.delete_shared_account(parts[1], by))
     if head == "users":
         if n == 1 and get:
             return h.json({"users": ad.user_rows(), "accounts": ad.accounts.public(), "me": by})
