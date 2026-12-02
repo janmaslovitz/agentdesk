@@ -134,6 +134,10 @@ exhausted_default_min = 60  # an exhausted account with no known reset time: how
 | `prefer-claude` | Claude accounts (subscription, API key) first, custom accounts as the fallback; only accounts strong enough for the tier/role. |
 | `prefer-cheap` | Custom accounts and priced accounts first, cheapest first, whatever their strength. |
 
+Shared server accounts (below) join this pool like any other account. Under `fixed` a shared account's per-user limit
+(`user_limit_usd`, `user_limits`) is enforced by the instance: when the user has spent their share, the call falls back
+to the project's own account when that is possible (`fallback = true`), and fails only if it is not.
+
 `min_strength` sets, per tier or role, the weakest account strength that may be chosen. Defaults: `mechanical`
 weak, `router` weak, `memory` weak, `standard` standard, `reviewer` standard, `coworker` standard, `hard` strong,
 `architect` strong. Other keys default to weak.
@@ -754,6 +758,31 @@ user could read another user's files on disk; the gateway itself never lets one 
    `agentdesk ALL=(%agentdesk-users) NOPASSWD: /usr/bin/python3 -m agentdesk serve *` (put the accounts in group
    `agentdesk-users`, or list them). The gateway runs `sudo -n -u agentdesk-<username> -- python -m agentdesk serve ...`.
 4. Or set `run_as = "systemd-run"` when the gateway runs as root: it uses `systemd-run --pipe --uid=agentdesk-<username>`.
+
+**Shared server accounts.** The admin can offer one API account to several users without giving them the key. Define it
+in `server.toml` (restart the gateway after editing):
+
+```toml
+[[accounts]]
+name = "team-deepseek"
+kind = "custom"
+base_url = "https://api.deepseek.com/v1"
+key_env = "TEAM_DEEPSEEK_KEY"       # an environment variable of the gateway (or use key_file, see below)
+key_file = ""                       # or: key_file = "/etc/agentdesk/deepseek.key" (a 0600 file the gateway reads)
+models = { haiku = "deepseek-chat", sonnet = "deepseek-chat", opus = "deepseek-reasoner" }
+strength = "standard"
+users = ["alice", "bob"]            # who may use it
+user_limit_usd = 5.0                # spend limit per user
+user_limits = { bob = 2.0 }         # optional per-user overrides
+```
+
+The key stays on the server: it is read from the gateway's environment or the 0600 `key_file`, and handed only to the
+allowed instances as `AGENTDESK_SHARED_KEY_<NAME>` (here `AGENTDESK_SHARED_KEY_TEAM_DEEPSEEK`). It is never shown in the
+UI or the API, and never written to state files or logs. Users see only the account's name, strength, status and their
+own spend. A personal account a user defined with the same name wins over the shared one. Unlike the admin-cabinet
+accounts in `<server-home>/accounts.json` (which only name an environment variable and are written into one user's
+`settings.toml`), shared accounts are defined once in `server.toml` and offered to every listed user. Health and spend
+are shared, see `docs/SERVER.md` ("Account routing").
 
 ## Server (Debian, headless)
 

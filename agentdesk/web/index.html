@@ -449,10 +449,16 @@ async function arOpen(name) {
   await arLoad();
   if (name) arEditOpen(name);
 }
+function arSharedRow(a, h, n, roles, av) {
+  const sp = h && h.user_limit_usd != null ? ` · <span class="muted">your spend today $${esc(Number(h.user_spent_usd_today || 0).toFixed(2))} of $${esc(Number(h.user_limit_usd).toFixed(2))}</span>` : "";
+  const st = a.strength ? ` · strength ${esc(a.strength)}` : "";
+  return `<div class="acct"><span class="dot${h ? (h.available ? " on" : "") : (a.ready ? " on" : "")}"></span><b>${n}</b> <span class="muted">server account</span>${st} · ${av ? esc(av) : (a.ready ? "ready" : "not ready")}${sp} · roles: ${roles || "none"}</div>`;
+}
 function arList() {
   $("arAccounts").innerHTML = (ov?.accounts || []).map(a => {
     const n = esc(a.name), roles = (a.roles || []).map(esc).join(", ");
     const h = arHealth[a.name], av = arAvail(h);
+    if (a.shared || (h && h.shared)) return arSharedRow(a, h, n, roles, av);
     return `<div class="acct"><span class="dot${h ? (h.available ? " on" : "") : (a.ready ? " on" : "")}"></span><b>${n}</b> <span class="muted">${esc(a.kind)}</span>
       · ${a.ready ? "ready" : "not ready"} · ${av ? esc(av) + " · " : ""}${h && h.last_error ? `<span class="muted">last error: ${esc(h.last_error)}</span> · ` : ""}<button data-n="${n}" onclick="arReset(this.dataset.n)">Reset</button> · roles: ${roles || "none"}${a.managed ? ` <span class="muted">(managed by the server administrator)</span>` : ""}
       ${a.managed ? "" : `<button data-n="${n}" onclick="arEditOpen(this.dataset.n)">Edit</button> <button data-n="${n}" onclick="arDelete(this.dataset.n)">Delete</button>`}
@@ -474,7 +480,7 @@ function arRender() {
   const byKey = Object.fromEntries(arRows.map(r => [r.key, r]));
   $("arRoles").innerHTML = `<table><tr><th>Role</th><th>Account</th><th>Model</th></tr>` + AR_ROLES.map(k => {
     const r = byKey[k] || {key: k, account: "", known: true};
-    const opts = [`<option value="">(project's account)</option>`].concat(arOpts.map(a => `<option value="${esc(a.name)}"${a.name === r.account ? " selected" : ""}>${esc(a.name)}</option>`));
+    const opts = [`<option value="">(project's account)</option>`].concat(arOpts.map(a => `<option value="${esc(a.name)}"${a.name === r.account ? " selected" : ""}>${esc(a.name)}${a.shared || (a.health && a.health.shared) ? " (server)" : ""}</option>`));
     if (r.account && !r.known) opts.push(`<option value="${esc(r.account)}" selected>${esc(r.account)} (unknown)</option>`);
     return `<tr><td><b>${esc(k)}</b></td><td><select id="arS_${esc(k)}" data-init="${esc(r.account || "")}">${opts.join("")}</select>${!r.account && arPol !== "fixed" ? ` <span class="muted">auto</span>` : ""}${r.known === false ? ` <span style="color:var(--warn,#d29922)">unknown account</span>` : ""}</td>
       <td>${esc(r.model || "default")} → ${esc(r.resolved_model || "?")} <span class="muted">on ${esc(r.effective_account || "?")}</span></td></tr>`;
@@ -497,6 +503,7 @@ async function arEditOpen(name) {
   const a = r.account;
   if (!a) { note(r.error || "no such account"); return; }
   const box = $("arEdit"); box.style.display = "";
+  if (a.shared) { box.innerHTML = `<div class="muted">${esc(a.name)} is managed by the server administrator and can't be changed here.</div>`; return; }
   if (a.managed) { box.innerHTML = `<div class="muted">${esc(a.name)} is managed by the server administrator and can't be changed here.</div>`; return; }
   let f = "";
   if (a.kind === "custom") f = `<label>Base URL</label><input id="arBase" value="${esc(a.base_url)}">

@@ -85,7 +85,7 @@ def settings_view(p: core.Project) -> dict:
     return {"slug": p.slug, "name": p.name, "repo": str((p.cfg.get("repo") or {}).get("path", "")),
             "base": str((p.cfg.get("repo") or {}).get("base", "")),
             "account": str(p.cfg.get("account", "")),
-            "accounts": [str(a.get("name")) for a in core.settings().get("accounts", [])],
+            "accounts": [str(a.get("name")) for a in core.all_accounts()],
             "quick": _gate_list(p, "quick"), "final": _gate_list(p, "final"), "timeout_s": timeout,
             "toml": core._project_text(p)}
 
@@ -169,7 +169,7 @@ def update_settings(p: core.Project, d: dict) -> dict:
             text = _set_key(text, "repo", "base", core.toml_str(d["base"]))
         if "account" in d:
             field = "account"
-            names = [a.get("name") for a in core.settings().get("accounts", [])]
+            names = [a.get("name") for a in core.all_accounts()]
             if d["account"] not in names:
                 raise ValueError(f"no account {d['account']!r}")
             text = _set_key(text, None, "account", core.toml_str(d["account"]))
@@ -222,7 +222,7 @@ def save_toml(p: core.Project, text: str, allow_repo_change: bool = False) -> di
         for k in ("path", "worktrees"):
             if repo.get(k) != cur.get(k):
                 return bad(f"repo.{k} can't be changed here", "repo")
-    if "account" in cfg and cfg["account"] not in [a.get("name") for a in core.settings().get("accounts", [])]:
+    if "account" in cfg and cfg["account"] not in [a.get("name") for a in core.all_accounts()]:
         return bad(f"no account {cfg['account']!r}", "account")
     g = cfg.get("gates", {})
     if not isinstance(g, dict):

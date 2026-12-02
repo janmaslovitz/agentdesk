@@ -108,6 +108,10 @@ ADMIN_PAGE = """<!doctype html>
  <section><h2>Claude accounts</h2><p class="muted">Keys are never stored or shown here: an API-key account names the environment
  variable (set where the instances run) that holds the key. Users only see the names of the accounts assigned to them.</p>
  <div class="tw"><table><thead><tr><th>Name</th><th>Kind</th><th>Key variable / config folder</th><th></th></tr></thead><tbody id="at"></tbody></table></div></section>
+ <section><h2>Server accounts (server.toml)</h2><p class="muted">Read-only: these shared accounts are edited in server.toml
+ on the server, not here. Spend is per user, in USD.</p>
+ <div class="tw"><table><thead><tr><th>Name</th><th>Kind</th><th>Strength</th><th>Users</th><th>Limit / day</th><th>Key</th><th>Status</th><th>Spend per user (today / 30 days)</th></tr></thead>
+ <tbody id="sat"></tbody></table></div></section>
  <section><h2>Add or change an account</h2><div class="row">
   <label>Name<input id="an"></label>
   <label>Kind<select id="ak"><option value="api_key">API key (env variable)</option><option value="subscription">Login (config folder)</option><option value="custom">Custom provider</option></select></label>
@@ -294,7 +298,19 @@ $("zadd").onclick = async () => {
   b.disabled = false;
 };
 
+async function loadServerAccounts() {
+  const r = await act(() => api("GET", "/admin/api/shared-accounts")); if (!r) return; const tb = $("sat"); tb.replaceChildren();
+  if (!r.accounts.length) tb.append(el("tr", {}, el("td", { class: "muted", colspan: 8 }, "No server accounts in server.toml.")));
+  const usd = (v) => "$" + Number(v || 0).toFixed(2);
+  for (const a of r.accounts) tb.append(el("tr", {}, el("td", {}, a.name), el("td", {}, a.kind), el("td", {}, a.strength || "-"),
+    el("td", { class: "wrap" }, a.users.join(", ") || "-"),
+    el("td", { class: "wrap" }, (a.user_limit_usd == null ? "-" : usd(a.user_limit_usd)) + Object.entries(a.user_limits || {}).map(([u, v]) => ", " + u + "=" + usd(v)).join("")),
+    el("td", {}, el("span", { class: "chip " + (a.has_key ? "ok" : "bad") }, a.has_key ? "set" : "missing")),
+    el("td", {}, el("span", { class: "chip " + (a.status === "ok" ? "ok" : "warn") }, a.status)),
+    el("td", { class: "wrap" }, Object.entries(a.spent_by_user || {}).map(([u, s]) => u + ": " + usd(s.today) + " / " + usd(s.month)).join("; ") || "-")));
+}
 async function loadAccounts() {
+  loadServerAccounts();
   const r = await act(() => api("GET", "/admin/api/accounts")); if (!r) return; const tb = $("at"); tb.replaceChildren();
   if (!r.accounts.length) tb.append(el("tr", {}, el("td", { class: "muted", colspan: 4 }, "No accounts defined.")));
   for (const a of r.accounts) tb.append(el("tr", {}, el("td", {}, a.name), el("td", {}, a.kind === "api_key" ? "API key" : a.kind === "custom" ? "Custom" : "Login"), el("td", { class: "wrap" }, a.kind === "custom" ? a.base_url + " \u00b7 " + a.key_env + " \u00b7 " + Object.entries(a.models || {}).map(([k, v]) => k + "=" + v).join(", ") : a.key_env || a.config_dir || "(default login)"),

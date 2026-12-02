@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .. import __version__, reliability, storage as storage_mod
-from . import admin as admin_mod
+from . import admin as admin_mod, shared_accounts
 from .instances import GATEWAY_HEADER, InstanceError, InstanceManager
 from .sessions import SessionTable, Throttle
 from .users import Audit, UserStore, harden_home
@@ -137,7 +137,15 @@ class Gateway:
         if self.instances.prepare is None:
             self.instances.prepare = self.prepare_instance
         if getattr(self.instances, "extra_env", False) is None:
-            self.instances.extra_env = lambda name, user_home: storage_mod.instance_env(home, cfg, user_home)
+            self.instances.extra_env = lambda name, user_home: {
+                **storage_mod.instance_env(home, cfg, user_home), **self.shared_env(name)}
+        self.shared_state = shared_accounts.state_dir(home, cfg)
+        if cfg.get("accounts"):
+            try:
+                self.shared_state.mkdir(parents=True, exist_ok=True, mode=0o770)
+                os.chmod(self.shared_state, 0o770)
+            except OSError as e:
+                self.audit.log("shared accounts state folder", error=str(e)[:200])
         harden_home(home, not cfg.get("run_as_users"))
         reliability.configure_logs(cfg.get("log_max_mb"), cfg.get("log_keep"))
 
@@ -208,7 +216,35 @@ class Gateway:
         admin_mod.sync_accounts(user_home, sorted(assigned), defs)
         allowed = {d["key_env"] for d in defs if d["name"] in assigned and d.get("kind") in ("api_key", "custom") and d.get("key_env")}
         candidates = {d["key_env"] for d in defs if d.get("kind") in ("api_key", "custom") and d.get("key_env")} | CREDENTIAL_ENV
+        shared = (getattr(self, "cfg", None) or {}).get("accounts") or []  # (tests call this with a bare stand-in)
+        if not shared:  # accounts removed from server.toml: a leftover file would still announce them
+            try:
+                (user_home / shared_accounts.FILE_NAME).unlink(missing_ok=True)
+            except OSError:
+                pass
+        else:
+            mine = shared_accounts.allowed(shared, username)
+            data = shared_accounts.instance_file(shared, username, self.shared_state)
+            try:
+                shared_accounts.write_instance_file(user_home, data)
+            except OSError as e:
+                self.audit.log("shared accounts file", user=username, error=str(e)[:200])
+            if mine:
+                self.audit.log("shared accounts", user=username, accounts=[d["name"] for d in mine])
+            candidates |= {d["key_env"] for d in shared}
+            candidates |= {shared_accounts.env_name(d["name"]) for d in shared if d not in mine}
+            candidates |= {k for k in os.environ if k.startswith(shared_accounts.ENV_PREFIX)
+                           and k not in {shared_accounts.env_name(d["name"]) for d in mine}}
         return sorted(candidates - allowed)
+
+    def shared_env(self, username: str) -> dict[str, str]:
+        """AGENTDESK_SHARED_KEY_<NAME> for each shared account this user may use and whose key can be found."""
+        env = {}
+        for d in shared_accounts.allowed(self.cfg.get("accounts") or [], username):
+            key = shared_accounts.resolve_key(d)
+            if key:
+                env[shared_accounts.env_name(d["name"])] = key
+        return env
 
     def storage_tool(self, u: dict, *args: str) -> dict:
         """The project tool for the storage cleanup (hygiene in the user's own process / OS account)."""
