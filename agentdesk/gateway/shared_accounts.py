@@ -135,14 +135,32 @@ def _dotenv_value(path: str, name: str) -> str:
 
 
 def resolve_key(d: dict) -> str:
-    """The key: the environment variable key_env, else its line in the dotenv key_file, else "". Never logged."""
+    """The key: the environment variable key_env, else its line in the dotenv key_file, else the content of
+    secret_file (an admin-managed account), else "". Never logged."""
     name = d.get("key_env") or ""
-    if not name:
-        return ""
-    key = os.environ.get(name, "")
-    if not key and d.get("key_file"):
+    key = os.environ.get(name, "") if name else ""
+    if not key and name and d.get("key_file"):
         key = _dotenv_value(str(d["key_file"]), name)
+    if not key and d.get("secret_file"):
+        try:
+            key = Path(str(d["secret_file"])).read_text(encoding="utf-8").strip()
+        except (OSError, ValueError):
+            key = ""
     return key
+
+
+def provider_of(d: dict) -> str:
+    """'claude' | 'deepseek' | 'other': the stored provider of an admin account, else told from the def."""
+    if d.get("provider") in ("claude", "deepseek", "other"):
+        return d["provider"]
+    from urllib.parse import urlsplit
+    try:
+        host = (urlsplit(str(d.get("base_url") or "")).hostname or "").lower()
+    except ValueError:
+        host = ""
+    if host == "api.deepseek.com":
+        return "deepseek"
+    return "claude" if d.get("kind") == "api_key" else "other"
 
 
 def state_dir(home: Path, cfg: dict) -> Path:
@@ -155,7 +173,7 @@ def instance_file(defs: list[dict], username: str, state: Path) -> dict:
     for d in allowed(defs, username):
         limits = d.get("user_limits") or {}
         limit = limits.get(username, d.get("user_limit_usd"))
-        a: dict = {"name": d["name"], "kind": d["kind"]}
+        a: dict = {"name": d["name"], "kind": d["kind"], "provider": provider_of(d)}
         if d["kind"] == "custom":
             a["base_url"] = d["base_url"]
         a["models"] = dict(d.get("models") or {})
@@ -199,7 +217,8 @@ def usage(state_dir, name: str, days: int = 30) -> dict:
     """Read-only view of <state_dir>/<name>.json (written by acctmgr): the current status and the spend per user,
     `today` and the last `days` days (`month`). A missing or bad file reads as an idle account with no spend."""
     import datetime as dt
-    out: dict = {"status": "ok", "spent_by_user": {}, "limits": {}}
+    out: dict = {"status": "ok", "spent_by_user": {}, "tokens_by_user": {}, "totals_by_user": {},
+                 "limits": {}}
     try:
         st = json.loads((Path(state_dir) / (re.sub(r"[^A-Za-z0-9_.-]", "_", str(name)) + ".json")).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -230,6 +249,36 @@ def usage(state_dir, name: str, days: int = 30) -> dict:
             if first <= d <= today:
                 m_sum += v
         out["spent_by_user"][str(user)] = {"today": round(t_sum, 6), "month": round(m_sum, 6)}
+    def _n(v) -> int:
+        try:
+            return max(int(v or 0), 0)
+        except (TypeError, ValueError):
+            return 0
+
+    tb = st.get("tokens_by_user")
+    for user, per_day in (tb.items() if isinstance(tb, dict) else ()):
+        row = {"today": {"input": 0, "output": 0}, "month": {"input": 0, "output": 0}}
+        for day, v in (per_day.items() if isinstance(per_day, dict) else ()):
+            try:
+                d = dt.date.fromisoformat(str(day))
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(v, dict) or not first <= d <= today:
+                continue
+            for span in (("today", "month") if d == today else ("month",)):
+                row[span]["input"] += _n(v.get("input"))
+                row[span]["output"] += _n(v.get("output"))
+        out["tokens_by_user"][str(user)] = row
+    tot = st.get("totals_by_user")
+    for user, t in (tot.items() if isinstance(tot, dict) else ()):
+        if not isinstance(t, dict):
+            continue
+        try:
+            usd = round(float(t.get("usd") or 0), 6)
+        except (TypeError, ValueError):
+            usd = 0.0
+        out["totals_by_user"][str(user)] = {"usd": usd, "input": _n(t.get("input")), "output": _n(t.get("output")),
+                                            "since": t.get("since") if isinstance(t.get("since"), str) else None}
     if isinstance(st.get("limits"), dict):
         out["limits"] = dict(st["limits"])
     return out

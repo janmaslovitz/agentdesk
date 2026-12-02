@@ -22,18 +22,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .. import __version__, reliability, storage as storage_mod
-from . import admin as admin_mod, shared_accounts
+from . import admin as admin_mod, balance as balance_mod, shared_accounts
 from .instances import GATEWAY_HEADER, InstanceError, InstanceManager
 from .sessions import SessionTable, Throttle
 from .users import Audit, UserStore, harden_home
 
 CSRF_HEADER = "X-AgentDesk-CSRF"
 USER_HEADER = "X-AgentDesk-User"
+ROLE_HEADER = "X-AgentDesk-Role"  # 'admin' | 'user': the signed-in user's role (trusted: a client's own is dropped)
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer",
        "trailers", "transfer-encoding", "upgrade"}
 # Never passed to an instance: the gateway's cookie, our own control headers (a client must not set them), and the
 # browser's Origin / Referer (replaced: the instance only accepts its own loopback origin).
 DROP_REQUEST = HOP | {"host", "cookie", "origin", "referer", "content-length", GATEWAY_HEADER.lower(), USER_HEADER.lower(),
+                      ROLE_HEADER.lower(),
                       CSRF_HEADER.lower(), "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "forwarded"}
 DROP_RESPONSE = HOP | {"set-cookie", "server", "date"}
 # Claude credentials the claude CLI picks up from its environment: an instance only keeps one when an account assigned
@@ -140,12 +142,9 @@ class Gateway:
             self.instances.extra_env = lambda name, user_home: {
                 **storage_mod.instance_env(home, cfg, user_home), **self.shared_env(name)}
         self.shared_state = shared_accounts.state_dir(home, cfg)
-        if cfg.get("accounts"):
-            try:
-                self.shared_state.mkdir(parents=True, exist_ok=True, mode=0o770)
-                os.chmod(self.shared_state, 0o770)
-            except OSError as e:
-                self.audit.log("shared accounts state folder", error=str(e)[:200])
+        self.balances = balance_mod.Balances(self)
+        if self.shared_defs():
+            self.make_shared_state()
         harden_home(home, not cfg.get("run_as_users"))
         reliability.configure_logs(cfg.get("log_max_mb"), cfg.get("log_keep"))
 
@@ -201,6 +200,44 @@ class Gateway:
             return False, f"user store unreadable: {e}"
         return reliability.disk_ok(self.home, float(self.cfg.get("min_free_gb", 1.0)))
 
+    def make_shared_state(self) -> None:
+        """The folder where instances keep the shared accounts' usage (group-writable for per-user OS accounts)."""
+        try:
+            self.shared_state.mkdir(parents=True, exist_ok=True, mode=0o770)
+            os.chmod(self.shared_state, 0o770)
+        except OSError as e:
+            self.audit.log("shared accounts state folder", error=str(e)[:200])
+
+    def shared_defs(self) -> list[dict]:
+        """Every shared account: the server.toml ones (source 'server'; read on every call) and the admin's
+        (source 'admin', from the shared store). An admin def never shadows a server.toml name."""
+        cfg = getattr(self, "cfg", None) or {}  # (tests call the methods below with a bare stand-in)
+        out = [{**d, "source": "server"} for d in cfg.get("accounts") or []]
+        store = getattr(getattr(self, "admin", None), "shared_store", None)
+        if store is not None:
+            names = {d["name"] for d in out}
+            try:
+                out += [d for d in store.list() if d["name"] not in names]
+            except ValueError as e:  # an unreadable store: the server.toml accounts still work
+                audit = getattr(self, "audit", None)
+                if audit is not None:
+                    audit.log("shared accounts store", error=str(e)[:200])
+        return out
+
+    def refresh_shared_files(self) -> None:
+        """Rewrite <user home>/shared-accounts.json of every user (after an admin change of a shared account);
+        removed for a user who may use none. A running instance re-reads it; a new key needs a restart."""
+        defs = self.shared_defs()
+        for u in self.users.list():
+            home = Path(u["home"])
+            try:
+                if not home.is_dir():
+                    continue
+                shared_accounts.write_instance_file(
+                    home, shared_accounts.instance_file(defs, u["username"], self.shared_state))
+            except OSError as e:
+                self.audit.log("shared accounts file", user=u["username"], error=str(e)[:200])
+
     def prepare_instance(self, username: str, user_home: Path) -> list[str]:
         """Before an instance starts: its settings.toml holds exactly the user's assigned accounts, and the key
         variables of every account not assigned to it (and the gateway's own Claude credentials) stay out of its
@@ -216,7 +253,7 @@ class Gateway:
         admin_mod.sync_accounts(user_home, sorted(assigned), defs)
         allowed = {d["key_env"] for d in defs if d["name"] in assigned and d.get("kind") in ("api_key", "custom") and d.get("key_env")}
         candidates = {d["key_env"] for d in defs if d.get("kind") in ("api_key", "custom") and d.get("key_env")} | CREDENTIAL_ENV
-        shared = (getattr(self, "cfg", None) or {}).get("accounts") or []  # (tests call this with a bare stand-in)
+        shared = Gateway.shared_defs(self)
         if not shared:  # accounts removed from server.toml: a leftover file would still announce them
             try:
                 (user_home / shared_accounts.FILE_NAME).unlink(missing_ok=True)
@@ -240,7 +277,7 @@ class Gateway:
     def shared_env(self, username: str) -> dict[str, str]:
         """AGENTDESK_SHARED_KEY_<NAME> for each shared account this user may use and whose key can be found."""
         env = {}
-        for d in shared_accounts.allowed(self.cfg.get("accounts") or [], username):
+        for d in shared_accounts.allowed(self.shared_defs(), username):
             key = shared_accounts.resolve_key(d)
             if key:
                 env[shared_accounts.env_name(d["name"])] = key
@@ -285,6 +322,7 @@ class Gateway:
             try:
                 self.instances.tick()
                 self.sessions.sweep()
+                self.balances.tick()  # provider balances, cached; refreshed off this thread
                 self.storage.tick()  # starts the background disk walker / auto-clean when due; never blocks
             except Exception as e:  # never let supervision die
                 self.audit.log("supervisor error", error=repr(e)[:300])
@@ -594,6 +632,7 @@ class Handler(BaseHTTPRequestHandler):
                 conn.putheader("Origin", f"http://127.0.0.1:{inst.port}")
             conn.putheader(GATEWAY_HEADER, inst.token)
             conn.putheader(USER_HEADER, username)
+            conn.putheader(ROLE_HEADER, "admin" if getattr(self, "role", "user") == "admin" else "user")
             conn.putheader("X-Forwarded-For", self.ip)
             conn.putheader("X-Forwarded-Proto", self.gw.scheme)
             if n or self.command in UNSAFE:

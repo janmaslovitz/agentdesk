@@ -90,7 +90,7 @@ def test_instance_file_contract_and_no_secrets(tmp_path, monkeypatch):
                      {"name": "k", "kind": "api_key", "key_env": "OTHER_KEY", "users": ["bob"]}])
     data = sa.instance_file(defs, "alice", tmp_path / "st")
     assert data == {"version": 1, "user": "alice", "state_dir": str(tmp_path / "st"), "accounts": [{
-        "name": "team-glm", "kind": "custom", "base_url": "https://api.example.com/anthropic",
+        "name": "team-glm", "kind": "custom", "provider": "other", "base_url": "https://api.example.com/anthropic",
         "models": {"sonnet": "glm-4.6"}, "strength": "weak", "auto": True,
         "key_env": "AGENTDESK_SHARED_KEY_TEAM_GLM", "user_limit_usd": 3.0}]}
     bob = sa.instance_file(defs, "bob", tmp_path / "st")

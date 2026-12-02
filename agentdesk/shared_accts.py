@@ -121,3 +121,20 @@ def update_state(name, fn) -> dict:
             s = r
         core.write_json(f, s, indent=2)
     return s
+
+
+BALANCE_KEYS = ("name", "provider", "available", "currency", "total", "fetched_at", "error")
+
+
+def read_balance(name) -> dict | None:
+    """The provider balance the gateway last fetched for a shared account (<state_dir>/<name>.balance.json), or None."""
+    d = state_dir()
+    if d is None:
+        return None
+    try:  # not core.read_json: that would quarantine (rename) a file the gateway owns
+        b = json.loads((d / f"{_safe(name)}.balance.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(b, dict):
+        return None
+    return {k: b.get(k) for k in BALANCE_KEYS}
