@@ -766,9 +766,9 @@ in `server.toml` (restart the gateway after editing):
 [[accounts]]
 name = "team-deepseek"
 kind = "custom"
-base_url = "https://api.deepseek.com/v1"
-key_env = "TEAM_DEEPSEEK_KEY"       # an environment variable of the gateway (or use key_file, see below)
-key_file = ""                       # or: key_file = "/etc/agentdesk/deepseek.key" (a 0600 file the gateway reads)
+base_url = "https://api.deepseek.com/anthropic"
+key_env = "TEAM_DEEPSEEK_KEY"       # the name of an environment variable of the gateway; the key is read from it,
+key_file = "/etc/agentdesk/deepseek.env"   # or read it from a 0600 file with a TEAM_DEEPSEEK_KEY=... line (key_env is still its variable name)
 models = { haiku = "deepseek-chat", sonnet = "deepseek-chat", opus = "deepseek-reasoner" }
 strength = "standard"
 users = ["alice", "bob"]            # who may use it

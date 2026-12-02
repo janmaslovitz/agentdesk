@@ -146,9 +146,9 @@ Put the instance accounts in one group and give that group write access, for exa
 sudo groupadd agentdesk-users            # if it does not exist yet
 sudo usermod -aG agentdesk-users agentdesk-alice
 sudo usermod -aG agentdesk-users agentdesk-bob
-sudo mkdir -p /srv/agentdesk/shared-accounts
-sudo chown -R agentdesk:agentdesk-users /srv/agentdesk/shared-accounts   # the gateway's user owns it, the group writes
-sudo chmod -R 2775 /srv/agentdesk/shared-accounts   # group read/write, setgid so new files keep the group
+sudo mkdir -p /var/lib/agentdesk-server/home/shared-accounts   # the default <server-home>/shared-accounts
+sudo chown -R agentdesk:agentdesk-users /var/lib/agentdesk-server/home/shared-accounts   # the gateway's user owns it, the group writes
+sudo chmod -R 2775 /var/lib/agentdesk-server/home/shared-accounts   # group read/write, setgid so new files keep the group
 ```
 
 The per-user limit is enforced by the instances: each instance checks `spent_by_user` before a call and records the
