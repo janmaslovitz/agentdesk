@@ -17,6 +17,7 @@ import asyncio
 import copy
 import datetime as dt
 import json
+import logging
 import os
 import re
 import shutil
@@ -167,10 +168,26 @@ DEFAULT_SETTINGS = """# AgentDesk settings. Edit here or in the dashboard.
 #   key_env = "DEEPSEEK_API_KEY"   # NAME of the env variable holding the key, never the key
 #   key_file = ""                  # optional dotenv file, read only when key_env is not set
 #   models = { haiku = "deepseek-chat", sonnet = "deepseek-chat", opus = "deepseek-reasoner" }
+#   strength = "standard"          # optional: "weak", "standard" or "strong" (default: custom "standard", others "strong")
+#   auto = true                    # optional: false = routing never picks it by itself (only when a tier/role/task names it)
 [[accounts]]
 name = "default"
 kind = "subscription"
 config_dir = ""
+
+# Routing: which account each call runs on. Without this table (or policy = "fixed") every tier and role runs on
+# its configured `account` (else the project's), as always. The other policies choose among the [[accounts]] that
+# are available (not out of quota, not failing), serve the model and are strong enough for the tier or role:
+#   "cheapest-capable": the cheapest such account; "prefer-claude": Claude accounts first, custom ones as a fallback;
+#   "prefer-cheap": priced custom accounts first, whatever their strength.
+# An `account` on a tier/role, or in a task's header, pins it (ahead of the policy); fallback = true lets routing
+# move a pinned call to another account while the pinned one is out of quota or failing. exhaust_at: the usage
+# fraction (0..1) from which an account counts as exhausted.
+# [routing]
+# policy = "cheapest-capable"
+# fallback = true
+# exhaust_at = 0.98
+# min_strength = { mechanical = "weak", standard = "standard", hard = "strong", reviewer = "standard" }
 
 [limits]
 usage_max_age_min = 30
@@ -1454,6 +1471,7 @@ class Task:
     crates: list[str] = field(default_factory=list)
     files: list[str] = field(default_factory=list)   # what it touches (optional): the graph checks overlaps with it
     effort: str | None = None                          # low | medium | high (optional; else the router or the tier decides)
+    account: str | None = None                         # an [[accounts]] name pinning the worker (ahead of the tier's)
 
 
 _TASK_SKIP = object()  # cached verdict for a file that isn't a runnable task (no header, draft, invalid)
@@ -1471,7 +1489,8 @@ def _parse_task(f: Path):
             return _TASK_SKIP
         return Task(str(h["id"]), h["title"], m.group(2).strip(), h.get("tier"), [str(d) for d in h.get("depends", [])],
                     list(h.get("crates", [])), [str(x) for x in h.get("files", [])],
-                    h.get("effort") if h.get("effort") in EFFORTS else None)
+                    h.get("effort") if h.get("effort") in EFFORTS else None,
+                    str(h["account"]) if h.get("account") else None)
     except (tomllib.TOMLDecodeError, KeyError):
         return _TASK_SKIP
 
@@ -3097,14 +3116,19 @@ class Meter:
             used = round(max(0.0, pct(after) - pct(before)), 1)
         return {"usage_before": pct(before), "usage_after": pct(after), "usage_used_pct": used}
 
-    def see(self, msg, cost=_NO_COST) -> None:
+    def see(self, msg, cost=_NO_COST, acct: str | None = None) -> None:
+        """Count a message of a call made on account `acct` (default: the project's account)."""
+        acct = acct or self.acct
         if isinstance(msg, RateLimitEvent):
             info = msg.rate_limit_info
-            record_rate_limit(self.acct, info)
+            record_rate_limit(acct, info)
+            if str(info.status) == "rejected":
+                _acct_health("mark_exhausted", acct, reason="usage limit reached")
         if isinstance(msg, ResultMessage):
             c = msg.total_cost_usd if cost is _NO_COST else cost
             if c:
                 self.state["spent_usd"] = round(self.state.get("spent_usd", 0.0) + c, 4)
+                _acct_health("report_cost", acct, c)
             totals = self.state.setdefault("tokens", {})
             for k, v in usage_tokens(msg.usage).items():
                 totals[k] = totals.get(k, 0) + v
@@ -3118,6 +3142,15 @@ class Meter:
         if self.state.get("spent_usd", 0.0) >= self.budget() + self.state.get("budget_base", 0.0):
             return f"run budget {self.budget():g} USD spent"
         return None
+
+
+def _acct_health(fn: str, *args, **kw) -> None:
+    """Call acctmgr.<fn> (health state: exhausted, spend); bookkeeping that must never break a run."""
+    try:
+        from . import acctmgr
+        getattr(acctmgr, fn)(*args, **kw)
+    except Exception as e:
+        logging.getLogger(__name__).warning("account health: %s failed (%s)", fn, e)
 
 
 def record_rate_limit(acct: str, info) -> None:
@@ -3300,7 +3333,7 @@ def result_text(content) -> str:
 
 ACTIVITY_TEXT = 400              # chars kept of a text snippet, tool input or error
 ACTIVITY_MAX_BYTES = 512 * 1024  # per task file; past it only the key events (start, result, check, retry ...) are kept
-ACTIVITY_KEY = {"start", "routed", "result", "check", "retry", "network_retry", "escalate"}
+ACTIVITY_KEY = {"start", "routed", "result", "check", "retry", "network_retry", "escalate", "fallback"}
 FILE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 
 
@@ -3741,6 +3774,7 @@ def rung_label(tier: str, effort: str | None) -> str:
 
 
 _TIER_EFFORT = object()  # work(): use the tier's own effort
+NETWORK_RESUME = "A network error interrupted you. Continue the task exactly where you left off."
 
 
 async def work(p: Project, store: Store, task: Task, wt: Path, tier: str, brief: str, meter: Meter,
@@ -3752,13 +3786,43 @@ async def work(p: Project, store: Store, task: Task, wt: Path, tier: str, brief:
         t["effort"] = effort
     entry = meter.state["tasks"][task.id]
     gate_env = {k: str(v) for k, v in p.cfg.get("gates", {}).get("env", {}).items()}
-    acct_name = str(t.get("account") or "")
-    acct = role_account(p, acct_name, store.log)
-    model = resolve_model(acct, t["model"])
-    opts = options(p, role="worker", log=store.log, account=acct, model=t["model"], effort=t.get("effort"), max_turns=int(t["max_turns"]), max_budget_usd=float(t["budget_usd"]),
-                   cwd=str(wt), permission_mode="acceptEdits", setting_sources=["project"], can_use_tool=guard(wt), env=gate_env)
+    from . import acctmgr, routing
+    acct_name = str(task.account or t.get("account") or "")
+    d = routing.choose(p, "worker", tier=tier, model=t["model"], pinned=acct_name, log=store.log)
+    routing.log_decision(d, store.log, task=task.id)
+    first_message = message = WORKER_PROMPT.format(id=task.id, title=task.title, brief=brief, body=task.body)
+
+    def on(dec) -> tuple[dict, str, str, ClaudeAgentOptions]:
+        """(account, resolved model, account name for the run records, options) for a routing decision."""
+        a = dec.account
+        o = options(p, role="worker", log=store.log, account=a, model=t["model"], effort=t.get("effort"), max_turns=int(t["max_turns"]),
+                    max_budget_usd=float(t["budget_usd"]), cwd=str(wt), permission_mode="acceptEdits", setting_sources=["project"],
+                    can_use_tool=guard(wt), env=dict(gate_env))
+        # policy "fixed": the configured name, as before routing existed (empty = the project's account)
+        return a, resolve_model(a, t["model"]), (acct_name if dec.policy == "fixed" else dec.name), o
+
+    acct, model, run_acct, opts = on(d)
+
+    def fail_over(kind: str | None, detail: str):
+        """A call failed on its account (limit, login, overload): the next account routing offers, or None."""
+        if kind not in ("rate_limit", "auth", "overload"):
+            return None
+        nd = routing.next_after_failure(p, d, kind, detail[:300], log=store.log)
+        if nd is None:
+            return None
+        routing.log_decision(nd, store.log, task=task.id)
+        store.log(f"{task.id}: {d.name} failed ({kind}: {detail[:120]}); continuing on {nd.name}")
+        act.add("fallback", attempt=attempt, account=nd.name, text=f"{d.name}: {kind}: {detail[:200]}")
+        return nd
+
+    def note(last: str) -> str:
+        n = ("\n\nNote: a previous attempt at this task was interrupted (its account hit a limit or failed) and you "
+             "continue on another one. The worktree may already contain part of the work: check it and go on.")
+        if last not in (first_message, NETWORK_RESUME):
+            n += f"\n\nThe last instruction before the interruption was:\n{last}"
+        return first_message + n
+
     summary = ""
-    message = WORKER_PROMPT.format(id=task.id, title=task.title, brief=brief, body=task.body)
     attempts = int(s["limits"]["retries_per_tier"])
     attempt, net_try, session_id, delays = 1, 0, None, network_delays()
     reviews = 0
@@ -3767,30 +3831,37 @@ async def work(p: Project, store: Store, task: Task, wt: Path, tier: str, brief:
     while True:
         # A network error (reset, refused, dropped ...) ends the connection, not the task: wait, reconnect to the same
         # session and go on, instead of crashing the run (which counted against the task's retries).
+        # A limit / login / overload failure moves the task to the next account routing offers (a fresh session:
+        # the old one belongs to the old account), without using up an attempt.
+        switch, in_call = None, True
         try:
             async with ClaudeSDKClient(options=replace(opts, resume=session_id) if session_id else opts) as client:
                 while attempt <= attempts:
                     if meter.stop_reason():
                         return False, summary
-                    tok = meter.begin()
+                    in_call, tok = True, meter.begin()
                     store.log(f"{task.id}: {tier} ({model}{', ' + t['effort'] if t.get('effort') else ''}) attempt {attempt}")
-                    act.add("start", tier=tier, model=model, effort=t.get("effort"), attempt=attempt)
+                    act.add("start", tier=tier, model=model, effort=t.get("effort"), attempt=attempt, account=d.name)
                     await client.query(message)
                     async for msg in client.receive_response():
                         wcost = call_cost(acct, t["model"], msg) if isinstance(msg, ResultMessage) else None
-                        meter.see(msg, cost=wcost)
+                        meter.see(msg, cost=wcost, acct=d.name or None)
                         act.see(msg)
                         session_id = getattr(msg, "session_id", None) or session_id
                         if isinstance(msg, AssistantMessage):
                             for b in msg.content:
                                 if isinstance(b, TextBlock):
                                     summary = b.text
+                        if isinstance(msg, RateLimitEvent) and str(msg.rate_limit_info.status) == "rejected":
+                            switch = fail_over("rate_limit", f"usage limit reached ({msg.rate_limit_info.rate_limit_type or 'limit'})")
+                            if switch is not None:
+                                break
                         if isinstance(msg, ResultMessage):
-                            entry.setdefault("runs", []).append({"tier": tier, "model": model, "account": acct_name, "effort": t.get("effort"),
+                            entry.setdefault("runs", []).append({"tier": tier, "model": model, "account": run_acct, "effort": t.get("effort"),
                                                                  "cost_usd": wcost, "turns": msg.num_turns,
                                                                  "error": msg.is_error, "attempt": attempt, "tokens": usage_tokens(msg.usage),
                                                                  "at": dt.datetime.now().isoformat(timespec="seconds"), **meter.end(tok),
-                                                                 **cost_source(acct, t["model"])})
+                                                                 **cost_source(acct, t["model"]), "routing": d.reason})
                             try:
                                 run = act.take_stats()
                                 run.update(turns=msg.num_turns, cost_usd=wcost, duration_ms=msg.duration_ms, tier=tier, attempt=attempt)
@@ -3798,7 +3869,13 @@ async def work(p: Project, store: Store, task: Task, wt: Path, tier: str, brief:
                             except Exception as e:  # stats must never break a run
                                 store.log(f"{task.id}: tool stats failed ({e})")
                             store.save(meter.state)
+                            if msg.is_error and switch is None:
+                                text = str(msg.result or msg.subtype or "")
+                                switch = fail_over(acctmgr.classify_error(text), text)
                     meter.release(tok)  # (already released by end() unless the answer had no result)
+                    if switch is not None:
+                        break
+                    in_call = False
                     ok, failure = await check_worktree(p, store, task, wt, meter)
                     if not ok and ENV_FAILURE in failure:
                         act.add("check", ok=False, text=failure[-ACTIVITY_TEXT:])
@@ -3839,18 +3916,27 @@ async def work(p: Project, store: Store, task: Task, wt: Path, tier: str, brief:
                     attempt += 1
                     if attempt <= attempts:
                         act.add("retry", attempt=attempt, text="checks failed; the worker is asked to fix the cause")
-            return False, summary
+            if switch is None:
+                return False, summary
         except Exception as e:
             meter.release(tok)
-            if not is_transient(e) or net_try >= len(delays):
-                raise
-            store.log(f"{task.id}: network error ({str(e)[:120] or type(e).__name__}); retrying in {delays[net_try]:g}s "
-                      f"(try {net_try + 1}/{len(delays)})")
-            act.add("network_retry", text=str(e)[:200] or type(e).__name__, delay_s=delays[net_try], resume=bool(session_id))
-            if session_id:
-                message = "A network error interrupted you. Continue the task exactly where you left off."
-            await asyncio.sleep(delays[net_try])
-            net_try += 1
+            # only a failure of the model call itself (not of the checks, whose output may say "429" or "401")
+            if in_call and switch is None:
+                switch = fail_over(acctmgr.classify_error(f"{type(e).__name__}: {e} {getattr(e, 'stderr', '') or ''}"), str(e))
+            if switch is None:
+                if not is_transient(e) or net_try >= len(delays):
+                    raise
+                store.log(f"{task.id}: network error ({str(e)[:120] or type(e).__name__}); retrying in {delays[net_try]:g}s "
+                          f"(try {net_try + 1}/{len(delays)})")
+                act.add("network_retry", text=str(e)[:200] or type(e).__name__, delay_s=delays[net_try], resume=bool(session_id))
+                if session_id:
+                    message = NETWORK_RESUME
+                await asyncio.sleep(delays[net_try])
+                net_try += 1
+        if switch is not None:
+            d = switch
+            acct, model, run_acct, opts = on(d)
+            session_id, message = None, note(message)
 
 
 _FAIL_FILE = re.compile(r"(?m)^(?:FAILED |ERROR )?([\w./\\-]+\.(?:py|rs|ts|tsx|js|go|java|kt))(?::\d+)?::")
