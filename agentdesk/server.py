@@ -2125,20 +2125,71 @@ def reset_account(name) -> str | None:
     return None
 
 
-def roles_payload(p=None) -> dict:
+def _status_text(h: dict) -> str:
+    """One human sentence for an account's health."""
+    st = h.get("status")
+    until = str(h.get("until") or "")
+    at = until[11:16] if len(until) >= 16 else ""
+    if st == "ok":
+        return "Ready"
+    if st == "user_limit":
+        return "Your daily limit is used up; it resets at midnight"
+    if st == "no_key":
+        return "No API key on the server" if h.get("shared") else "No API key set"
+    if st == "auth_failed":
+        return "Login failed"
+    if st == "cooldown":
+        return f"Resting until {at} after a rate limit" if at else "Resting after a rate limit"
+    if st == "exhausted":
+        return f"Usage limit reached; available again at {at}" if at else "Usage limit reached"
+    if st == "gone":
+        return "This account no longer exists"
+    return "Unavailable"
+
+
+def _provider(a: dict) -> str:
+    """'claude' | 'deepseek' | 'other'. Shared accounts say so in the instance file; personal ones are derived."""
+    if acctmgr.is_shared(a.get("name")):
+        v = str(a.get("provider") or "").lower()
+        return v if v in ("claude", "deepseek") else "other"
+    if a.get("kind") in (None, "", "subscription", "api_key"):
+        return "claude"
+    host = (urllib.parse.urlsplit(str(a.get("base_url") or "")).hostname or "").lower()
+    return "deepseek" if host == "api.deepseek.com" else "other"
+
+
+def account_card(a: dict, h: dict | None = None) -> dict:
+    from . import shared_accts
+    name = a.get("name")
+    h = h or health_view(name)
+    spent = acctmgr.spend_summary(name)
+    toks = [spent[k].get(d, 0) for k in ("tokens_today", "tokens_month", "tokens_total") for d in ("input", "output")]
+    lim = h.get("user_limit_usd")
+    left = None if lim is None else round(max(0.0, lim - float(h.get("user_spent_usd_today") or 0)), 6)
+    shared = acctmgr.is_shared(name)
+    return {"provider": _provider(a), "status_text": _status_text(h), "spent": spent,
+            "counts_tokens": any(toks),
+            "limit": {"user_limit_usd": lim, "left_usd": left} if shared and lim is not None else None,
+            "balance": shared_accts.read_balance(name) if shared else None,
+            "plan": reading_view(name) if not shared and core.usage_capable(a) else None}
+
+
+def roles_payload(p=None, can_manage: bool = True) -> dict:
     managed = acct_admin.managed_names()
     accts = []
     for a in core.all_accounts():
+        h = health_view(a.get("name"))
         if acctmgr.is_shared(a.get("name")):
             cap = acctmgr.capabilities(a)
             accts.append({"name": a.get("name"), "shared": True, "managed": True,
-                          "health": health_view(a.get("name")), "strength": cap["strength"]})
+                          "health": h, "strength": cap["strength"], "card": account_card(a, h)})
             continue
         cap = acctmgr.capabilities(a)
         accts.append({"name": a.get("name"), "kind": a.get("kind") or "subscription", "managed": a.get("name") in managed,
-                      "health": health_view(a.get("name")), "strength": cap["strength"], "models": cap["models"]})
+                      "health": h, "strength": cap["strength"], "models": cap["models"], "card": account_card(a, h)})
     return {"ok": True, "roles": core.role_rows(p), "accounts": accts, "policy": routing.policy(),
-            "policies": list(routing.POLICIES), "decisions": acctmgr.recent_decisions(20)}
+            "policies": list(routing.POLICIES), "decisions": acctmgr.recent_decisions(20),
+            "can_manage": bool(can_manage), "multi_user": multi_user()}
 
 
 def account_rows() -> list[dict]:
@@ -2152,7 +2203,8 @@ def account_rows() -> list[dict]:
         if acctmgr.is_shared(a.get("name")):
             rows.append({"name": a.get("name"), "shared": True, "managed": True, "where": "server account",
                          "ready": acctmgr._has_key(a), "roles": role_keys.get(a.get("name"), []),
-                         "strength": acctmgr.strength(a), "health": health_view(a.get("name"))})
+                         "strength": acctmgr.strength(a), "health": health_view(a.get("name")),
+                         "card": account_card(a)})
             continue
         cfg_dir = Path(a["config_dir"]).expanduser() if a.get("config_dir") else Path.home() / ".claude"
         if a.get("kind") == "api_key":
@@ -2167,7 +2219,7 @@ def account_rows() -> list[dict]:
             where = str(cfg_dir)
         rows.append({"name": a.get("name"), "kind": a.get("kind", "subscription"), "where": where, "ready": ready,
                      "managed": a.get("name") in managed, "roles": role_keys.get(a.get("name"), []),
-                     "health": health_view(a.get("name")),
+                     "health": health_view(a.get("name")), "card": account_card(a),
                      "email": st["email"] if core.usage_capable(a) else "",
                      "usage": core.account_usage(a.get("name", "default")).get("rate_limits", {}),
                      "reading": reading_view(a.get("name", "default")), "max_age_min": core.usage_max_age_min(),
@@ -3037,6 +3089,8 @@ def git_post(p: core.Project, what: str, d: dict) -> dict:
 # ----------------------------------------------------------------------------- request guard
 
 GATEWAY_HEADER = "X-AgentDesk-Gateway-Token"
+ROLE_HEADER = "X-AgentDesk-Role"  # set by the gateway (any client copy is stripped); trusted only with a gateway token
+ACCOUNTS_READONLY = "accounts are managed by the server administrator"
 LOOPBACK_NAMES = ("127.0.0.1", "localhost", "[::1]")
 
 
@@ -3089,6 +3143,20 @@ class Guard:
 
 
 GUARD = Guard()
+
+
+def multi_user() -> bool:
+    """True when the instance runs behind the gateway (a gateway token is configured)."""
+    return bool(GUARD.token)
+
+
+def is_account_write(parts: list[str]) -> bool:
+    """POST routes that change accounts, roles or the routing policy (not the read-only /test)."""
+    if parts in (["api", "accounts"], ["api", "roles"]):
+        return True
+    if len(parts) == 4 and parts[:2] == ["api", "accounts"]:
+        return parts[3] in ("edit", "delete", "usage", "login")
+    return len(parts) == 5 and parts[:2] == ["api", "accounts"] and parts[3] == "login" and parts[4] in ("code", "cancel")
 
 
 def default_allowed(host: str, port: int, extra=()) -> list[str]:
@@ -3346,6 +3414,10 @@ class Handler(BaseHTTPRequestHandler):
             self.json({"error": bad[1]}, bad[0])
         return bad is None
 
+    def can_manage_accounts(self) -> bool:
+        """Desktop: always. Behind the gateway: only when it vouches for an admin (it sets/strips X-AgentDesk-Role)."""
+        return not multi_user() or self.headers.get(ROLE_HEADER) == "admin"
+
     def do_GET(self):
         if not self.guard(False):
             return None
@@ -3374,7 +3446,7 @@ class Handler(BaseHTTPRequestHandler):
                 p = core.project(q["p"]) if q.get("p") else None
             except KeyError:
                 p = None
-            return self.json(roles_payload(p))
+            return self.json(roles_payload(p, self.can_manage_accounts()))
         if len(parts) == 3 and parts[:2] == ["api", "accounts"]:
             try:
                 view = acct_admin.public_view(urllib.parse.unquote(parts[2]))
@@ -3431,6 +3503,8 @@ class Handler(BaseHTTPRequestHandler):
         upload = (parts == ["api", "projects", "import"] and "zip" in (self.headers.get("Content-Type") or "")) \
             or (len(parts) == 4 and parts[:2] == ["api", "p"] and parts[3] == "attachments")  # raw bodies, not JSON
         d = {} if upload else self.body()
+        if is_account_write(parts) and not self.can_manage_accounts():
+            return self.json({"error": ACCOUNTS_READONLY}, 403)
         if parts[:2] == ["api", "v1"]:
             code, obj = service.rest("POST", [urllib.parse.unquote(x) for x in parts[2:]], query, d if isinstance(d, dict) else {})
             return self.json(obj, code)
@@ -3525,7 +3599,7 @@ class Handler(BaseHTTPRequestHandler):
                     err = reset_account(d.get("reset"))
                     if err:
                         return self.json({"ok": False, "error": err, "field": "reset"})
-                return self.json(roles_payload())
+                return self.json(roles_payload(None, True))
             if len(parts) == 4 and parts[:2] == ["api", "accounts"] and parts[3] in ("edit", "delete", "test"):
                 name = urllib.parse.unquote(parts[2])
                 if parts[3] == "edit":

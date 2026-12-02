@@ -12,7 +12,7 @@ from agentdesk import acct_admin, core, server, shared_accts
 SECRET = "sk-fake-shared-value-075-QQQ"
 ENV = "AGENTDESK_SHARED_KEY_TEAM075"
 URL = "https://shared-provider-075.example/anthropic"
-ALLOWED_ROLES = {"name", "shared", "managed", "strength", "health"}
+ALLOWED_ROLES = {"name", "shared", "managed", "strength", "health", "card"}
 ALLOWED_ROWS = ALLOWED_ROLES | {"roles", "where", "ready"}
 
 
