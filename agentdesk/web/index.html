@@ -368,6 +368,11 @@ button.sm, .menu > summary { padding: 2px 8px; font-size: 12px; }
   <h4>Roles</h4>
   <div class="muted">Which account each role runs on. Empty = the project's account. Saved to settings.toml. Keys are never stored: accounts only name the environment variable that holds one.</div>
   <div id="arRoles"></div>
+  <h4>Routing policy</h4>
+  <div class="row"><select id="arPolicy" onchange="arPolicyHint()"></select> <button onclick="arSavePolicy()">Save policy</button></div>
+  <div id="arPolicyHint" class="muted"></div>
+  <h4>Last routing decisions</h4>
+  <div id="arDecisions"></div>
   <p id="arMsg" class="muted"></p>
   <div class="row"><button onclick="closeDlg('dAccounts')">Close</button><button class="primary" id="arSave" onclick="arSaveRoles()">Save roles</button></div>
 </dialog>
@@ -404,7 +409,39 @@ const money = n => "$" + ((n||0) < 1 ? (n||0).toFixed(3) : (n||0).toFixed(2));
 const sumTok = t => (t?.input||0)+(t?.output||0)+(t?.cache_read||0)+(t?.cache_write||0);
 let ov = null, cur = localStorage.getItem("agentdesk.project"), st = null, selTask = null, chatFor = null;
 
-let arRows = [], arOpts = [], arDel = null;
+let arRows = [], arOpts = [], arDel = null, arPol = "fixed", arHealth = {};
+const AR_POLICY_HELP = {"fixed": "Every role runs on its configured account; nothing is replaced.",
+  "cheapest-capable": "Pick the cheapest available account that is strong enough for the task.",
+  "prefer-claude": "Prefer Claude accounts; use others when they are unavailable.",
+  "prefer-cheap": "Prefer cheaper accounts; use stronger ones only when needed."};
+function arAvail(h) {
+  if (!h) return "";
+  const t = h.until ? new Date(h.until).toLocaleString() : "";
+  if (h.status === "exhausted") return "exhausted until " + t;
+  if (h.status === "cooldown") return "cooldown" + (t ? " until " + t : "");
+  if (h.status === "auth_failed") return "auth failed";
+  if (h.status === "no_key") return "no key";
+  if (h.status === "gone") return "gone";
+  return h.available ? "available" : (h.status || "unavailable");
+}
+function arPolicyHint() { $("arPolicyHint").textContent = AR_POLICY_HELP[$("arPolicy").value] || ""; }
+async function arReset(name) {
+  const r = await api("/api/roles", {reset: name});
+  if (!r.ok) { $("arMsg").textContent = r.error || "could not reset"; return; }
+  $("arMsg").textContent = "Reset " + name + ".";
+  await arLoad();
+}
+async function arSavePolicy() {
+  const r = await api("/api/roles", {policy: $("arPolicy").value});
+  if (!r.ok) { $("arMsg").textContent = r.error || "could not save policy"; return; }
+  $("arMsg").textContent = "Policy saved.";
+  await arLoad();
+}
+function arDecisionsRender(list) {
+  const rows = (list || []).map(d => `<tr><td>${esc(d.at || "")}</td><td>${esc(d.project || "")}${d.task ? " / " + esc(d.task) : ""}</td>
+    <td>${esc(d.role || "")}${d.tier ? " / " + esc(d.tier) : ""}</td><td>${esc(d.account || "")}</td><td>${esc(d.model || "")}</td><td>${esc(d.reason || "")}</td></tr>`).join("");
+  $("arDecisions").innerHTML = rows ? `<table><tr><th>Time</th><th>Project / task</th><th>Role / tier</th><th>Account</th><th>Model</th><th>Reason</th></tr>${rows}</table>` : `<div class="muted">No routing decisions yet.</div>`;
+}
 const AR_ROLES = ["router", "mechanical", "standard", "hard", "reviewer", "architect", "memory", "coworker"];
 async function arOpen(name) {
   $("arMsg").textContent = ""; $("arEdit").style.display = "none"; $("arEdit").innerHTML = "";
@@ -415,8 +452,9 @@ async function arOpen(name) {
 function arList() {
   $("arAccounts").innerHTML = (ov?.accounts || []).map(a => {
     const n = esc(a.name), roles = (a.roles || []).map(esc).join(", ");
-    return `<div class="acct"><span class="dot${a.ready ? " on" : ""}"></span><b>${n}</b> <span class="muted">${esc(a.kind)}</span>
-      · ${a.ready ? "ready" : "not ready"} · roles: ${roles || "none"}${a.managed ? ` <span class="muted">(managed by the server administrator)</span>` : ""}
+    const h = arHealth[a.name], av = arAvail(h);
+    return `<div class="acct"><span class="dot${h ? (h.available ? " on" : "") : (a.ready ? " on" : "")}"></span><b>${n}</b> <span class="muted">${esc(a.kind)}</span>
+      · ${a.ready ? "ready" : "not ready"} · ${av ? esc(av) + " · " : ""}${h && h.last_error ? `<span class="muted">last error: ${esc(h.last_error)}</span> · ` : ""}<button data-n="${n}" onclick="arReset(this.dataset.n)">Reset</button> · roles: ${roles || "none"}${a.managed ? ` <span class="muted">(managed by the server administrator)</span>` : ""}
       ${a.managed ? "" : `<button data-n="${n}" onclick="arEditOpen(this.dataset.n)">Edit</button> <button data-n="${n}" onclick="arDelete(this.dataset.n)">Delete</button>`}
       ${a.kind === "custom" ? `<button data-n="${n}" onclick="arTest(this.dataset.n)">Check connection</button> <span id="arT_${n}" class="muted"></span>` : ""}</div>`;
   }).join("") || `<div class="muted">No accounts.</div>`;
@@ -425,7 +463,12 @@ async function arLoad() {
   ov = await api("/api/overview"); arList();
   const r = await api("/api/roles?p=" + encodeURIComponent(cur || ""));
   if (!r.ok) { $("arMsg").textContent = r.error || "could not load roles"; return; }
-  arRows = r.roles; arOpts = r.accounts || []; arRender();
+  arRows = r.roles; arOpts = r.accounts || []; arPol = r.policy || "fixed";
+  arHealth = Object.fromEntries(arOpts.map(a => [a.name, a.health]));
+  const sel = $("arPolicy");
+  sel.innerHTML = (r.policies || []).map(x => `<option value="${esc(x)}"${x === arPol ? " selected" : ""}>${esc(x)}</option>`).join("");
+  sel.dataset.init = arPol; arPolicyHint();
+  arList(); arRender(); arDecisionsRender(r.decisions);
 }
 function arRender() {
   const byKey = Object.fromEntries(arRows.map(r => [r.key, r]));
@@ -433,15 +476,18 @@ function arRender() {
     const r = byKey[k] || {key: k, account: "", known: true};
     const opts = [`<option value="">(project's account)</option>`].concat(arOpts.map(a => `<option value="${esc(a.name)}"${a.name === r.account ? " selected" : ""}>${esc(a.name)}</option>`));
     if (r.account && !r.known) opts.push(`<option value="${esc(r.account)}" selected>${esc(r.account)} (unknown)</option>`);
-    return `<tr><td><b>${esc(k)}</b></td><td><select id="arS_${esc(k)}" data-init="${esc(r.account || "")}">${opts.join("")}</select>${r.known === false ? ` <span style="color:var(--warn,#d29922)">unknown account</span>` : ""}</td>
+    return `<tr><td><b>${esc(k)}</b></td><td><select id="arS_${esc(k)}" data-init="${esc(r.account || "")}">${opts.join("")}</select>${!r.account && arPol !== "fixed" ? ` <span class="muted">auto</span>` : ""}${r.known === false ? ` <span style="color:var(--warn,#d29922)">unknown account</span>` : ""}</td>
       <td>${esc(r.model || "default")} → ${esc(r.resolved_model || "?")} <span class="muted">on ${esc(r.effective_account || "?")}</span></td></tr>`;
   }).join("") + `</table>`;
 }
 async function arSaveRoles() {
   const accounts = {};
   for (const k of AR_ROLES) { const e = $("arS_" + k); if (e && e.value !== e.dataset.init) accounts[k] = e.value; }
-  if (!Object.keys(accounts).length) { $("arMsg").textContent = "Nothing changed."; return; }
-  const r = await api("/api/roles", {accounts});
+  const body = {}, pol = $("arPolicy").value;
+  if (Object.keys(accounts).length) body.accounts = accounts;
+  if (pol && pol !== $("arPolicy").dataset.init) body.policy = pol;
+  if (!Object.keys(body).length) { $("arMsg").textContent = "Nothing changed."; return; }
+  const r = await api("/api/roles", body);
   if (!r.ok) { $("arMsg").textContent = r.error || "could not save"; return; }
   $("arMsg").textContent = "Saved.";
   await arLoad();
