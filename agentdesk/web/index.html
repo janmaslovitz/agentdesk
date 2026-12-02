@@ -186,7 +186,7 @@ button.sm, .menu > summary { padding: 2px 8px; font-size: 12px; }
   <h2>Auto-runner</h2>
   <div class="acct"><label><input type="checkbox" id="autoGlobal" onchange="toggleAuto(null, this.checked)"> Manage all projects automatically</label>
     <div class="m">Starts the next ready task, recovers and retries a crashed run once, flags the rest. Never merges or pushes.</div></div>
-  <h2>Accounts <button onclick="openDlg('dAccount')">+ Add</button></h2>
+  <h2>Accounts <span><button onclick="openDlg('dAccounts')">Roles</button> <button onclick="openDlg('dAccount')">+ Add</button></span></h2>
   <div id="accounts"></div>
   <div class="spacer"></div>
   <div id="upd" style="display:none;margin:6px 0"><button id="updBtn" onclick="installUpdate()"></button>
@@ -361,6 +361,23 @@ button.sm, .menu > summary { padding: 2px 8px; font-size: 12px; }
   <div class="row"><button onclick="closeDlg('dAccount')">Cancel</button><button class="primary" onclick="addAccount()">Add</button></div>
 </dialog>
 
+<dialog id="dAccounts" class="wide"><h3>Accounts and roles</h3>
+  <h4>Accounts</h4>
+  <div id="arAccounts"></div>
+  <div id="arEdit" style="display:none"></div>
+  <h4>Roles</h4>
+  <div class="muted">Which account each role runs on. Empty = the project's account. Saved to settings.toml. Keys are never stored: accounts only name the environment variable that holds one.</div>
+  <div id="arRoles"></div>
+  <p id="arMsg" class="muted"></p>
+  <div class="row"><button onclick="closeDlg('dAccounts')">Close</button><button class="primary" id="arSave" onclick="arSaveRoles()">Save roles</button></div>
+</dialog>
+
+<dialog id="dArConfirm"><h3>Delete account <span id="arCName"></span>?</h3>
+  <p>It is still in use. Deleting it clears these assignments:</p>
+  <div id="arCUses"></div>
+  <div class="row"><button onclick="closeDlg('dArConfirm')">Cancel</button><button class="primary" id="arCGo" onclick="arDeleteConfirmed()">Delete anyway</button></div>
+</dialog>
+
 <dialog id="dLogin"><h3>Sign in: <span id="lName"></span></h3>
   <p class="muted">1. Open the sign-in page and log in with the Claude account this AgentDesk account should use.</p>
   <p><a id="lUrl" href="#" target="_blank" rel="noopener">Open the sign-in page ↗</a></p>
@@ -387,6 +404,100 @@ const money = n => "$" + ((n||0) < 1 ? (n||0).toFixed(3) : (n||0).toFixed(2));
 const sumTok = t => (t?.input||0)+(t?.output||0)+(t?.cache_read||0)+(t?.cache_write||0);
 let ov = null, cur = localStorage.getItem("agentdesk.project"), st = null, selTask = null, chatFor = null;
 
+let arRows = [], arOpts = [], arDel = null;
+const AR_ROLES = ["router", "mechanical", "standard", "hard", "reviewer", "architect", "memory", "coworker"];
+async function arOpen(name) {
+  $("arMsg").textContent = ""; $("arEdit").style.display = "none"; $("arEdit").innerHTML = "";
+  if (!$("dAccounts").open) $("dAccounts").showModal();
+  await arLoad();
+  if (name) arEditOpen(name);
+}
+function arList() {
+  $("arAccounts").innerHTML = (ov?.accounts || []).map(a => {
+    const n = esc(a.name), roles = (a.roles || []).map(esc).join(", ");
+    return `<div class="acct"><span class="dot${a.ready ? " on" : ""}"></span><b>${n}</b> <span class="muted">${esc(a.kind)}</span>
+      · ${a.ready ? "ready" : "not ready"} · roles: ${roles || "none"}${a.managed ? ` <span class="muted">(managed by the server administrator)</span>` : ""}
+      ${a.managed ? "" : `<button data-n="${n}" onclick="arEditOpen(this.dataset.n)">Edit</button> <button data-n="${n}" onclick="arDelete(this.dataset.n)">Delete</button>`}
+      ${a.kind === "custom" ? `<button data-n="${n}" onclick="arTest(this.dataset.n)">Check connection</button> <span id="arT_${n}" class="muted"></span>` : ""}</div>`;
+  }).join("") || `<div class="muted">No accounts.</div>`;
+}
+async function arLoad() {
+  ov = await api("/api/overview"); arList();
+  const r = await api("/api/roles?p=" + encodeURIComponent(cur || ""));
+  if (!r.ok) { $("arMsg").textContent = r.error || "could not load roles"; return; }
+  arRows = r.roles; arOpts = r.accounts || []; arRender();
+}
+function arRender() {
+  const byKey = Object.fromEntries(arRows.map(r => [r.key, r]));
+  $("arRoles").innerHTML = `<table><tr><th>Role</th><th>Account</th><th>Model</th></tr>` + AR_ROLES.map(k => {
+    const r = byKey[k] || {key: k, account: "", known: true};
+    const opts = [`<option value="">(project's account)</option>`].concat(arOpts.map(a => `<option value="${esc(a.name)}"${a.name === r.account ? " selected" : ""}>${esc(a.name)}</option>`));
+    if (r.account && !r.known) opts.push(`<option value="${esc(r.account)}" selected>${esc(r.account)} (unknown)</option>`);
+    return `<tr><td><b>${esc(k)}</b></td><td><select id="arS_${esc(k)}" data-init="${esc(r.account || "")}">${opts.join("")}</select>${r.known === false ? ` <span style="color:var(--warn,#d29922)">unknown account</span>` : ""}</td>
+      <td>${esc(r.model || "default")} → ${esc(r.resolved_model || "?")} <span class="muted">on ${esc(r.effective_account || "?")}</span></td></tr>`;
+  }).join("") + `</table>`;
+}
+async function arSaveRoles() {
+  const accounts = {};
+  for (const k of AR_ROLES) { const e = $("arS_" + k); if (e && e.value !== e.dataset.init) accounts[k] = e.value; }
+  if (!Object.keys(accounts).length) { $("arMsg").textContent = "Nothing changed."; return; }
+  const r = await api("/api/roles", {accounts});
+  if (!r.ok) { $("arMsg").textContent = r.error || "could not save"; return; }
+  $("arMsg").textContent = "Saved.";
+  await arLoad();
+}
+async function arEditOpen(name) {
+  const r = await api("/api/accounts/" + encodeURIComponent(name));
+  const a = r.account;
+  if (!a) { note(r.error || "no such account"); return; }
+  const box = $("arEdit"); box.style.display = "";
+  if (a.managed) { box.innerHTML = `<div class="muted">${esc(a.name)} is managed by the server administrator and can't be changed here.</div>`; return; }
+  let f = "";
+  if (a.kind === "custom") f = `<label>Base URL</label><input id="arBase" value="${esc(a.base_url)}">
+    <label>Key environment variable NAME (not the key)</label><input id="arEnv" value="${esc(a.key_env)}">
+    <label>Key file (optional, path of a .env file)</label><input id="arFile" value="${esc(a.key_file)}">
+    <label>Model for haiku</label><input id="arMH" value="${esc((a.models || {}).haiku || "")}">
+    <label>Model for sonnet</label><input id="arMS" value="${esc((a.models || {}).sonnet || "")}">
+    <label>Model for opus</label><input id="arMO" value="${esc((a.models || {}).opus || "")}">`;
+  else if (a.kind === "api_key") f = `<label>Environment variable NAME (not the key)</label><input id="arEnv" value="${esc(a.key_env)}">`;
+  else f = `<label>Login folder</label><input id="arDir" value="${esc(a.config_dir)}">`;
+  box.innerHTML = `<h4>Edit ${esc(a.name)}</h4>${a.kind === "subscription" ? "" : `<div class="muted">${a.key_set ? "key set" : "key not set"}</div>`}${f}
+    <div class="row"><button onclick="$('arEdit').style.display='none'">Cancel</button><button class="primary" data-n="${esc(a.name)}" data-k="${esc(a.kind)}" onclick="arEditSave(this.dataset.n, this.dataset.k)">Save account</button></div>`;
+}
+async function arEditSave(name, kind) {
+  const d = {};
+  if (kind === "custom") Object.assign(d, {base_url: $("arBase").value.trim(), key_env: $("arEnv").value.trim(), key_file: $("arFile").value.trim(),
+    models: {haiku: $("arMH").value.trim(), sonnet: $("arMS").value.trim(), opus: $("arMO").value.trim()}});
+  else if (kind === "api_key") d.key_env = $("arEnv").value.trim();
+  else d.config_dir = $("arDir").value.trim();
+  const r = await api("/api/accounts/" + encodeURIComponent(name) + "/edit", d);
+  if (r.error) { note(r.error); return; }
+  $("arEdit").style.display = "none"; await arLoad(); refreshAll();
+}
+async function arDelete(name) {
+  const r = await api("/api/accounts/" + encodeURIComponent(name) + "/delete", {});
+  if (r.needs_confirm) {
+    arDel = name; $("arCName").textContent = name;
+    const u = r.used_by || {};
+    $("arCUses").innerHTML = `<div>Roles: ${(u.roles || []).map(esc).join(", ") || "none"}</div><div>Projects: ${(u.projects || []).map(esc).join(", ") || "none"}</div>`;
+    $("dArConfirm").showModal(); return;
+  }
+  if (!r.ok) { note(r.error || "could not delete"); return; }
+  await arLoad(); refreshAll();
+}
+async function arDeleteConfirmed() {
+  const name = arDel; closeDlg("dArConfirm"); if (!name) return;
+  const r = await api("/api/accounts/" + encodeURIComponent(name) + "/delete", {confirm: true});
+  arDel = null;
+  if (!r.ok) { note(r.error || "could not delete"); return; }
+  await arLoad(); refreshAll();
+}
+async function arTest(name) {
+  const el = $("arT_" + name); if (el) el.textContent = "checking…";
+  const r = await api("/api/accounts/" + encodeURIComponent(name) + "/test", {});
+  if (el) el.textContent = (r.ok ? "ok" : (r.message || r.error || "failed")) + (r.ms != null ? ` · ${r.ms} ms` : "");
+}
+
 async function api(path, body) {
   const r = await fetch(path, body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
   return r.json();
@@ -396,6 +507,7 @@ function openDlg(id) {
   if (id === "dImport") iOpen();
   if (id === "dNewProject") pOpen();
   if (id === "dProject") psOpen();
+  if (id === "dAccounts") { arOpen(); return; }
   $(id).showModal();
 }
 function closeDlg(id) { $(id).close(); }
@@ -722,7 +834,7 @@ async function refreshAllOnce() {
     const lims = Object.values(a.usage||{}), u = lims.length ? Math.max(...lims.map(l => l.utilization||0)) : null;
     return `<div class="acct"><span class="dot${a.ready?" on":""}"></span><b>${esc(a.name)}</b> <span class="muted">${a.kind==="api_key"?"API key":a.kind==="custom"?"custom":"subscription"}</span>
       <div class="m" style="color:${a.ready?"var(--ok,#3fb950)":"var(--warn,#d29922)"}">${a.ready?`Connected${a.email?" as "+esc(a.email):""}`:(a.kind==="api_key"||a.kind==="custom"?"Key not set":"Not connected")}</div>
-      <div class="m">${esc(a.where)}</div>
+      <div class="m">${esc(a.where)} <button style="padding:2px 8px;font-size:12px" onclick="arOpen('${esc(a.name)}')">Edit / roles</button></div>
       ${a.kind==="custom"?"":`<div class="m">${readingText(a.reading, a.max_age_min, a.auto_error)}</div>`}
       ${a.kind==="custom"?"":`<div style="margin-top:4px">Current usage: <input id="mu_${esc(a.name)}" type="number" min="0" max="100" step="1" style="width:56px" value="${a.reading&&a.reading.source==="manual"?Math.round(a.reading.utilization*100):""}"> %
         <button style="padding:2px 8px;font-size:12px" onclick="saveUsage('${esc(a.name)}')">Save</button></div>`}

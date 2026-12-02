@@ -80,6 +80,22 @@ Sidebar → Accounts → **+ Add**:
 Each project uses one account (chosen when adding it; changeable in its `project.toml`). The
 usage gauge is per account: runs pause when the account's usage reaches the threshold.
 
+### Accounts and roles
+
+Sidebar → Accounts → **Roles** (or **Edit / roles** in an account's row) opens **Accounts and roles**.
+
+- **Accounts**: kind, ready state and the roles that use each account. Non-managed accounts can be edited
+  (custom: base URL, key variable NAME, key file, haiku/sonnet/opus model ids; API key: variable name;
+  subscription: login folder) and deleted. If an account is still used by roles or projects, the dialog lists them
+  and deletes only after you confirm. Custom accounts have **Check connection** (ok or the error, and the latency).
+  Keys are never stored or shown: only the variable name or file path is saved, and the dialog says "key set" or "key not set".
+- **Gateway-managed accounts** (the block marked `agentdesk-gateway` in `settings.toml`) are read-only; the server
+  administrator manages them.
+- **Roles**: `router`, `mechanical`, `standard`, `hard`, `reviewer`, `architect`, `memory`, `coworker`. Each has an
+  account select (empty = the project's account) and shows the model alias, the resolved model and the effective
+  account. An assignment to an account that no longer exists is marked "unknown". **Save roles** writes
+  `account = "<name>"` into the role's table in `settings.toml` (tables: `[router]`, `[tiers.mechanical]`, `[tiers.standard]`, `[tiers.hard]`, `[review]`, `[architect]`, `[memory]`, `[chat.coworker]`).
+
 **Usage reading.** The gauge uses the newest reading of the account's usage, with its
 source and age. Source `sdk`: the percentage Claude Code reports in its rate-limit events during a
 run or chat (often missing, then there is no automatic reading). Source `manual`: type the number
